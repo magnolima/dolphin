@@ -1,0 +1,25 @@
+{
+  "General": {
+    "ModelSafetensors": "../../model/my_base_model/model.safetensors",
+    "VocabularyFile": "../../model/my_base_model/vocab.json",
+    "DatasetFile": "./README.MD",
+    "OutputVectors": "./embeddings.csv",
+    "ChunkSize": 512,
+    "ChunkStride": 384,
+    "UseGPU": true
+  },
+
+  "Transformer": {
+    "UseAbsolutePositionalEncoding": false,
+    "UseRoPE": true,
+    "Note": "Optional overrides from SafetensorsConfigFile",    
+    "MaxSeqLength": 1024
+  },
+
+  "SentenceEmbedding": {
+    "Pooling": "mean",
+    "Normalize": true,
+    "Temperature": 0.05,
+    "SymmetricLoss": true
+  }
+}

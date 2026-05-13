@@ -1,0 +1,45 @@
+{
+  "General": {
+    "Description": "Debug - Minimal configuration for testing and debugging",
+    "LogLevel": "full"
+  },
+  "Vocabulary": {
+    "MinFrequency": 5
+  },
+  "Dataset": {
+    "Note": "Sequence mode: Packed (stream) / Chunk / Truncate",
+    "SequenceMode": "Truncate",
+    "ChunkLen": 64,
+    "ChunkStride": 32
+  },
+  "Embeddings": {
+    "VocabSize": 5000,
+    "EmbedDim": 64,
+    "MaxSeqLength": 64,
+    "Activation": "actGELU",
+    "BroadcastAxis": "baRow"
+  },
+  "Transformer": {
+    "NumHeads": 2,
+    "HiddenDim": 128,
+    "NumLayers": 2,
+    "UseRoPE": false,
+    "UseAbsolutePositionalEncoding": true
+  },
+  "Training": {
+    "UseGPUTraining": false,
+    "UseTrueBatch": false,
+    "IsolateBatchAttention": false,
+    "BatchSize": 4,
+    "GradientAccumulationSteps": 1,
+    "Epochs": 2,
+    "LearningRate": 0.001,
+    "WeightDecay": 0.0,
+    "Dropout": 0.0,
+    "GradientClipNorm": 1.0,
+    "ValidationSplit": 0.2,
+    "LogEveryNSteps": 1,
+    "SaveEveryNSteps": 0,
+    "EmaSpan": 10
+  }
+}

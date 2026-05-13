@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>PascalGPT | Training Metrics</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+    <style>
+        :root {
+            --bg: #0d1117;
+            --card: #1c2229;
+            --border: #404040;
+            --text: #c9d1d9;
+            --accent: #58a6ff;
+            --green: #3fb950;
+            --highlight: #9cff58;
+            --orange: #d29922;
+            --red: #f85149;
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+            margin: 0;
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* Sidebar */
+        .sidebar {
+            width: 300px;
+            background: var(--card);
+            border-right: 1px solid var(--border);
+            padding: 20px;
+            overflow-y: auto;
+            font-size: 13px;
+            margin: 8px;
+            border-radius: 6px;
+        }
+
+        /* Gradient top bar (mirrors control panel style) */
+        .dashboard-topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 15px;
+            background: linear-gradient(90deg, rgba(88, 166, 255, 0.16), rgba(13, 17, 23, 0.7) 60%);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            color: var(--text);
+            font-size: 15px;
+            font-weight: 700;
+            padding: 12px 18px;
+        }
+
+        .topbar-title {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            letter-spacing: 0.2px;
+            white-space: nowrap;
+        }
+
+        .topbar-icon {
+            color: var(--accent);
+            font-size: 18px;
+        }
+
+        .topbar-controls {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            font-size: 13px;
+            font-weight: 400;
+        }
+
+        .topbar-controls strong {
+            white-space: nowrap;
+        }
+
+        .topbar-controls input[type="text"] {
+            min-width: 260px;
+            padding: 5px 8px;
+            background: var(--bg);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            font-size: 12px;
+        }
+
+        .topbar-controls button {
+            padding: 6px 15px;
+            background: var(--accent);
+            color: var(--bg);
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            white-space: nowrap;
+        }
+
+        .topbar-controls button:hover {
+            opacity: 0.9;
+        }
+
+        .topbar-controls label {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            white-space: nowrap;
+            font-size: 12px;
+        }
+
+        /* Sidebar title (mirrors control panel header) */
+        .sidebar-title {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: var(--accent);
+            font-size: 16px;
+            font-weight: 700;
+            margin-bottom: 16px;
+            padding-bottom: 14px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .sidebar-icon {
+            font-size: 18px;
+        }
+
+        /* Dataset display in the topbar */
+        .dataset-label {
+            color: #8b949e;
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            margin-right: 6px;
+        }
+
+        .dataset-name {
+            color: var(--accent);
+            font-family: 'Cascadia Code', 'Courier New', monospace;
+            font-size: 15px;
+            font-weight: 700;
+            text-transform: uppercase;
+        }
+
+
+
+        .meta-group {
+            margin-bottom: 15px;
+        }
+
+        .meta-label {
+            color: #8b949e;
+            display: block;
+            margin-bottom: 2px;
+        }
+
+        .meta-value {
+            color: var(--text);
+            font-family: 'Cascadia Code', 'Courier New', monospace;
+            font-weight: bold;
+        }
+
+        .meta-highlight {
+            color: var(--highlight);
+            text-shadow: 0 0 6px rgba(156, 255, 88, 0.35);
+        }
+
+        .file-loader {
+            margin-top: 16px;
+            padding-top: 12px;
+            border-top: 1px solid var(--border);
+        }
+
+        .file-loader label {
+            display: block;
+            color: #8b949e;
+            margin-bottom: 6px;
+        }
+
+        .file-loader input[type="file"] {
+            width: 100%;
+        }
+
+        /* Main Content */
+        .main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            padding: 8px;
+            overflow-y: auto;
+            gap: 8px;
+        }
+
+        .status-bar {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            background: var(--card);
+            padding: 10px 14px;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            font-size: 12px;
+        }
+
+        .status-label {
+            color: #8b949e;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            font-weight: 600;
+        }
+
+        .status-line {
+            color: var(--text);
+            font-family: 'Cascadia Code', 'Courier New', monospace;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            flex: 1;
+        }
+
+        .chart-box {
+            background: #282828;/*var(--card);*/
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 15px;
+            min-height: 280px;
+            display: flex;
+            flex-direction: column;
+            box-sizing: border-box;
+            padding-bottom: 52px;
+        }
+
+        .chart-box canvas {
+            flex: 1;
+            width: 100% !important;
+        }
+
+        h3 {
+            margin: 0 0 15px 0;
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: #8b949e;
+        }
+
+        .chart-sub {
+            margin: -8px 0 10px 0;
+            font-size: 12px;
+            color: var(--text);
+            font-family: 'Cascadia Code', 'Courier New', monospace;
+            opacity: 0.9;
+        }
+
+        input[type="file"] {
+            color: var(--text);
+            font-size: 12px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="sidebar" id="sidebar">
+        <div class="sidebar-title">
+            <span class="sidebar-icon">&#128202;</span>
+            <span>Training Metrics</span>
+        </div>
+        <div id="metaContent">Load a log to see model details...</div>
+        <div class="file-loader">
+            <label for="jsonlFile">Open processed JSONL file</label>
+            <input type="file" id="jsonlFile" accept=".jsonl,.txt" onchange="loadFromFileInput()">
+        </div>
+    </div>
+
+    <div class="main">
+        <div class="dashboard-topbar">
+            <span class="topbar-title">
+                <span class="dataset-label">Dataset</span>
+                <span class="dataset-name" id="datasetName">--</span>
+            </span>
+            <div class="topbar-controls">
+                <strong>Server URL:</strong>
+                <input type="text" id="serverUrl" value="http://localhost:9000/processing.jsonl">
+                <button onclick="connectToServer()">Connect</button>
+                <button id="btnExportPDF" onclick="generatePDF()" style="background: var(--green); display: none;">Export PDF</button>
+                <label>
+                    <input type="checkbox" id="chkAutoRefresh" onchange="toggleAutoRefresh()">
+                    Auto-refresh (5 s)
+                </label>
+            </div>
+        </div>
+        <div class="status-bar">
+            <div class="status-label">Last Step</div>
+            <div class="status-line" id="lastLine">--</div>
+        </div>
+
+        <div class="chart-box">
+            <h3>Training Loss Over Time</h3>
+            <div class="chart-sub" id="lossStatus">--</div>
+            <canvas id="chartLoss"></canvas>
+        </div>
+
+        <div class="chart-box">
+            <h3>Gradient Norm (Pre/Post Clip)</h3>
+            <div class="chart-sub" id="gradStatus">--</div>
+            <canvas id="chartGrad"></canvas>
+        </div>
+
+        <div class="chart-box">
+            <h3>Tokens per Second / Performance</h3>
+            <div class="chart-sub" id="perfStatus">--</div>
+            <canvas id="chartPerf"></canvas>
+        </div>
+    </div>
+
+    <script>
+        let autoRefreshTimer = null;
+        let currentServerUrl = null;
+        let trainingEnded = false;
+        let trainingEndNotified = false;
+        let trainingEndInfo = null;
+        let charts = {};
+        let currentStepsData = []; // Store the steps data globally for report generation
+
+        // Plugin para as linhas de Época
+        const epochLinesPlugin = {
+            id: 'epochLines',
+            afterDraw(chart, args, opts) {
+                const boundaries = opts && opts.boundaries ? opts.boundaries : [];
+                if (!boundaries.length) return;
+                const { ctx, chartArea, scales } = chart;
+                const xScale = scales.x;
+                const { top, bottom, left, right } = chartArea;
+                ctx.save();
+                ctx.lineWidth = 1.5;
+                boundaries.forEach((b) => {
+                    const x = xScale.getPixelForValue(b.step);
+                    if (x < left || x > right) return;
+                    ctx.strokeStyle = 'rgba(59, 70, 170, 0.85)';
+                    ctx.setLineDash([6, 4]);
+                    ctx.beginPath();
+                    ctx.moveTo(x, top);
+                    ctx.lineTo(x, bottom);
+                    ctx.stroke();
+                    const label = `E${b.epoch}`;
+                    const fontSize = 10; const padding = 4;
+                    ctx.setLineDash([]);
+                    ctx.font = `${fontSize}px sans-serif`;
+                    const textW = ctx.measureText(label).width;
+                    const boxW = textW + padding * 2; const boxH = fontSize + padding * 2;
+                    let boxX = x - boxW / 2; const boxY = top + 6;
+                    if (boxX < left + 2) boxX = left + 2;
+                    if (boxX + boxW > right - 2) boxX = right - boxW - 2;
+                    ctx.fillStyle = 'rgba(59, 70, 170, 0.25)';
+                    ctx.fillRect(boxX, boxY, boxW, boxH);
+                    ctx.strokeRect(boxX, boxY, boxW, boxH);
+                    ctx.fillStyle = '#c9d1d9';
+                    ctx.textBaseline = 'top';
+                    ctx.fillText(label, boxX + padding, boxY + padding - 1);
+                });
+                ctx.restore();
+            }
+        };
+
+        function connectToServer() {
+            const urlInput = document.getElementById('serverUrl');
+            currentServerUrl = urlInput.value.trim();
+            if (!currentServerUrl) return;
+            refreshFileData();
+            document.getElementById('chkAutoRefresh').checked = true;
+            toggleAutoRefresh();
+        }
+
+        function loadFromFileInput() {
+            const fileInput = document.getElementById('jsonlFile');
+            const file = fileInput.files[0];
+            if (!file) return;
+            if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+            document.getElementById('chkAutoRefresh').checked = false;
+            currentServerUrl = null;
+            const reader = new FileReader();
+            reader.onload = () => parseAndUpdate(String(reader.result || ''));
+            reader.readAsText(file);
+        }
+
+        function parseAndUpdate(text) {
+            const lines = text.split('\n').filter(l => l.trim());
+            const steps = [];
+            let meta = {};
+            lines.forEach(line => {
+                try {
+                    const data = JSON.parse(line);
+                    if (data.type === 'meta') meta = data;
+                    if (data.type === 'step') steps.push(data);
+                    if (data.type === 'training_end') {
+                        trainingEnded = true;
+                        trainingEndInfo = data;
+                    }
+                } catch (e) { }
+            });
+            updateUI(meta, steps);
+        }
+
+        function toggleAutoRefresh() {
+            if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+            if (document.getElementById('chkAutoRefresh').checked && currentServerUrl) {
+                autoRefreshTimer = setInterval(refreshFileData, 5000);
+            }
+        }
+
+        async function refreshFileData() {
+            if (!currentServerUrl) return;
+            try {
+                const response = await fetch(currentServerUrl + '?t=' + Date.now());
+                const text = await response.text();
+                parseAndUpdate(text);
+            } catch (error) { console.error(error); }
+        }
+        function updateUI(meta, steps) {
+            currentStepsData = steps; // Store the step array so generatePDF can access it
+
+            // Extract dataset name for the highlighted header
+            const datasetEl = document.getElementById('datasetName');
+            if (datasetEl) {
+                datasetEl.textContent = meta.dataset || meta.DATASET || '--';
+            }
+
+            const btnPdf = document.getElementById('btnExportPDF');
+            if (btnPdf) btnPdf.style.display = 'inline-block';
+
+            // Sidebar metadata (skip dataset since it is shown in the header)
+            let html = '';
+            for (const [key, value] of Object.entries(meta)) {
+                if (typeof value === 'object' || key === 'type') continue;
+                const k = key.toUpperCase();
+                if (k === 'DATASET') continue;
+                html += `<div class="meta-group"><span class="meta-label">${k}</span><span class="meta-value">${value}</span></div>`;
+            }
+            document.getElementById('metaContent').innerHTML = html;
+
+            // 2. Lógica dos Gráficos
+            const labels = steps.map(s => `E${s.epoch}-S${s.step}`);
+
+            // 2.1 Status do último step
+            const lastStep = steps.length ? steps[steps.length - 1] : null;
+            const now = new Date();
+            const pad2 = (n) => String(n).padStart(2, '0');
+            const hhmmss = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+            const fmt = (v, digits = 4) => Number.isFinite(v) ? Number(v).toFixed(digits) : '--';
+            const fmtInt = (v) => Number.isFinite(v) ? Math.round(v).toString() : '--';
+
+            if (lastStep) {
+                const stepLabel = `Epoch ${lastStep.epoch}: Step ${lastStep.step}/${lastStep.total_steps}`;
+                const lossLine = `batch loss=${fmt(lastStep.batch_loss)} | avg=${fmt(lastStep.avg_loss)} | EMA=${fmt(lastStep.ema)}`;
+                const perfLine = `${fmtInt(lastStep.tokens_per_sec)} tok/s`;
+                const line = `${hhmmss}> ${stepLabel} | ${lossLine} | ${perfLine}`;
+
+                const lastLineEl = document.getElementById('lastLine');
+                if (lastLineEl) lastLineEl.textContent = line;
+
+                const lossStatusEl = document.getElementById('lossStatus');
+                if (lossStatusEl) lossStatusEl.textContent = `${stepLabel} | ${lossLine}`;
+
+                const gradStatusEl = document.getElementById('gradStatus');
+                if (gradStatusEl) gradStatusEl.textContent = `pre=${fmt(lastStep.grad_norm_preclip)} | post=${fmt(lastStep.grad_norm)}`;
+
+                const perfStatusEl = document.getElementById('perfStatus');
+                if (perfStatusEl) perfStatusEl.textContent = `${fmtInt(lastStep.tokens_per_sec)} tok/s | tokens=${fmtInt(lastStep.tokens)} | time=${fmtInt(lastStep.time_ms)} ms`;
+            } else {
+                const lastLineEl = document.getElementById('lastLine');
+                if (lastLineEl) lastLineEl.textContent = '--';
+                const lossStatusEl = document.getElementById('lossStatus');
+                if (lossStatusEl) lossStatusEl.textContent = '--';
+                const gradStatusEl = document.getElementById('gradStatus');
+                if (gradStatusEl) gradStatusEl.textContent = '--';
+                const perfStatusEl = document.getElementById('perfStatus');
+                if (perfStatusEl) perfStatusEl.textContent = '--';
+            }
+
+            // --- LÓGICA DE SALTO PARA PERFORMANCE ---
+            const targetPoints = 300;
+            const perfStride = Math.max(1, Math.ceil(steps.length / targetPoints));
+
+            const filteredPerfData = steps
+                .filter((_, index) => index % perfStride === 0)
+                .map(s => s.tokens_per_sec);
+
+            const filteredLabels = labels.filter((_, index) => index % perfStride === 0);
+
+            renderLossChart('chartLoss', steps);
+
+            renderChart('chartGrad', labels, [
+                { label: 'Pre-clip', data: steps.map(s => s.grad_norm_preclip || 0), color: '#d29922' },
+                { label: 'Post-clip', data: steps.map(s => s.grad_norm || 0), color: '#3fb950' }
+            ]);
+
+            renderChart('chartPerf', filteredLabels, [
+                { label: 'Tokens/Sec', data: filteredPerfData, color: '#a371f7' }
+            ]);
+        }
+        /*
+        function updateUI(meta, steps) {
+            // 1. Sidebar
+            let html = '';
+            for (const [key, value] of Object.entries(meta)) {
+                if (typeof value === 'object' || key === 'type') continue;
+                html += `<div class="meta-group"><span class="meta-label">${key.toUpperCase()}</span><span class="meta-value">${value}</span></div>`;
+            }
+            document.getElementById('metaContent').innerHTML = html;
+        
+            // 2. Gráficos
+            const labels = steps.map(s => `E${s.epoch}-S${s.step}`);
+            renderLossChart('chartLoss', steps);
+        
+            renderChart('chartGrad', labels, [
+                { label: 'Pre-clip', data: steps.map(s => s.grad_norm_preclip || 0), color: '#d29922' },
+                { label: 'Post-clip', data: steps.map(s => s.grad_norm || 0), color: '#3fb950' }
+            ]);
+        
+            renderChart('chartPerf', labels, [
+                { label: 'Tokens/Sec', data: steps.map(s => s.tokens_per_sec), color: '#a371f7' }
+            ]);
+        }
+        */
+        function renderLossChart(canvasId, steps) {
+            if (!steps.length) return;
+
+            const targetBatchPoints = 300;
+            const batchStride = Math.max(1, Math.ceil(steps.length / targetBatchPoints));
+
+            const batchPoints = [], avgPoints = [], emaPoints = [], globalEmaPoints = [], epochBoundaries = [];
+            const seenEpochs = new Set();
+            let lastEpoch = null, lastX = null;
+
+            for (let i = 0; i < steps.length; i++) {
+                const s = steps[i];
+                const x = s.step + (s.epoch - 1) * s.total_steps;
+                if (lastEpoch !== null && s.epoch !== lastEpoch) {
+                    avgPoints.push({ x: lastX + 0.5, y: null });
+                }
+                if (s.epoch > 1 && !seenEpochs.has(s.epoch)) {
+                    epochBoundaries.push({ epoch: s.epoch, step: x });
+                    seenEpochs.add(s.epoch);
+                }
+                if (i % batchStride === 0) batchPoints.push({ x, y: s.batch_loss });
+                avgPoints.push({ x, y: s.avg_loss });
+                emaPoints.push({ x, y: s.ema });
+                globalEmaPoints.push({ x, y: s.ema_global || s.ema });
+                lastEpoch = s.epoch; lastX = x;
+            }
+
+            if (charts[canvasId]) {
+                const c = charts[canvasId];
+                c.data.datasets[0].data = batchPoints;
+                c.data.datasets[1].data = avgPoints;
+                c.data.datasets[2].data = emaPoints;
+                c.data.datasets[3].data = globalEmaPoints;
+                c.options.plugins.epochLines.boundaries = epochBoundaries;
+                c.update('none'); // Update sem flicker
+                return;
+            }
+
+            const ctx = document.getElementById(canvasId).getContext('2d');
+            charts[canvasId] = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    datasets: [
+                        { label: 'Batch Loss', data: batchPoints, borderColor: 'rgba(139, 148, 158, 0.4)', showLine: false, pointRadius: 2, order: 0 },
+                        { label: 'Avg (epoch)', data: avgPoints, borderColor: '#2ecc71', borderWidth: 1, pointRadius: 0, order: 3 },
+                        { label: 'EMA (epoch)', data: emaPoints, borderColor: '#e74c3c', borderWidth: 1, pointRadius: 0, order: 2 },
+                        { label: 'EMA (global)', data: globalEmaPoints, borderColor: '#3498db', borderWidth: 1, pointRadius: 0, order: 1 }
+                    ]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false, animation: false, parsing: false,
+                    scales: { x: { type: 'linear', display: false }, y: { grid: { color: '#30363d' } } },
+                    plugins: { epochLines: { boundaries: epochBoundaries } }
+                },
+                plugins: [epochLinesPlugin]
+            });
+        }
+
+        async function generatePDF() {
+            const btn = document.getElementById('btnExportPDF');
+            const originalText = btn.innerText;
+            btn.innerText = "Generating...";
+            btn.disabled = true;
+
+            const container = document.createElement('div');
+            container.style.width = '1000px'; // For html2canvas internal rendering
+            container.style.maxWidth = '90%'; // Ensures it uses 90% of a page equivalent
+            container.style.margin = '0 auto';  // Center the container
+            container.style.padding = '20px';
+            container.style.background = '#0d1117';
+            container.style.color = '#c9d1d9';
+            container.style.fontFamily = '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif';
+
+            // 1) Title
+            const title = document.createElement('h2');
+            title.innerText = 'Training Report: ' + (document.getElementById('datasetName').innerText || 'Unknown');
+            title.style.color = '#58a6ff';
+            title.style.margin = '0 0 5px 0';
+            container.appendChild(title);
+
+            // 4) Extraction timestamp
+            const now = new Date();
+            const timestamp = document.createElement('div');
+            timestamp.innerText = 'Extracted at: ' + now.toLocaleString();
+            timestamp.style.color = '#8b949e';
+            timestamp.style.fontSize = '12px';
+            timestamp.style.marginBottom = '20px';
+            timestamp.style.borderBottom = '1px solid #404040';
+            timestamp.style.paddingBottom = '15px';
+            container.appendChild(timestamp);
+
+            // 2) Charts (Extract only the 3 charts from chart-box)
+            const chartsContainer = document.createElement('div');
+            // Using flex to put charts side-by-side or stacked depending on width
+            chartsContainer.style.display = 'flex';
+            chartsContainer.style.flexDirection = 'column';
+            chartsContainer.style.gap = '15px';
+            chartsContainer.style.marginBottom = '20px';
+
+            // Iterate over existing chart boxes
+            const chartBoxes = document.querySelectorAll('.chart-box');
+            for (let i = 0; i < chartBoxes.length; i++) {
+                const box = chartBoxes[i];
+                const canvas = box.querySelector('canvas');
+                if (!canvas) continue;
+
+                const boxClone = document.createElement('div');
+                boxClone.style.background = '#282828';
+                boxClone.style.border = '1px solid #404040';
+                boxClone.style.borderRadius = '6px';
+                boxClone.style.padding = '15px';
+                
+                const h3 = box.querySelector('h3').cloneNode(true);
+                h3.style.color = '#8b949e';
+                h3.style.margin = '0 0 10px 0';
+                h3.style.fontSize = '14px';
+                h3.style.textTransform = 'uppercase';
+                boxClone.appendChild(h3);
+
+                const sub = box.querySelector('.chart-sub').cloneNode(true);
+                sub.style.marginBottom = '10px';
+                sub.style.fontSize = '12px';
+                sub.style.fontFamily = 'monospace';
+                sub.style.color = '#c9d1d9';
+                boxClone.appendChild(sub);
+
+                // Convert canvas to image
+                const img = document.createElement('img');
+                img.src = canvas.toDataURL('image/png', 1.0); 
+                // Fix height to prevent stretching, let width auto
+                img.style.maxHeight = '280px'; 
+                img.style.width = '100%';
+                img.style.objectFit = 'contain';
+                img.style.objectPosition = 'left top';
+
+                boxClone.appendChild(img);
+                chartsContainer.appendChild(boxClone);
+            }
+            container.appendChild(chartsContainer);
+
+            // 3) Text summary metadata (below charts)
+            const metaSectionTitle = document.createElement('h3');
+            metaSectionTitle.innerText = 'Training Configuration & Summary';
+            metaSectionTitle.style.color = '#58a6ff';
+            metaSectionTitle.style.borderBottom = '1px solid #404040';
+            metaSectionTitle.style.paddingBottom = '8px';
+            metaSectionTitle.style.marginTop = '10px';
+            metaSectionTitle.style.marginBottom = '15px';
+            container.appendChild(metaSectionTitle);
+
+            const metaContainer = document.createElement('div');
+            metaContainer.style.display = 'flex';
+            metaContainer.style.flexWrap = 'wrap';
+            metaContainer.style.gap = '8px';
+            metaContainer.style.marginBottom = '20px';
+            metaContainer.style.fontSize = '11px';
+                
+            document.querySelectorAll('.meta-group').forEach(mg => {
+                const clone = mg.cloneNode(true);
+                clone.style.background = '#1c2229';
+                clone.style.padding = '6px 10px';
+                clone.style.borderRadius = '6px';
+                clone.style.border = '1px solid #404040';
+                clone.style.minWidth = '150px';
+                clone.style.flex = '1 1 auto';
+                
+                // Ensure labels and values are styled correctly in the clone
+                const label = clone.querySelector('.meta-label');
+                if (label) {
+                    label.style.color = '#8b949e';
+                    label.style.display = 'block';
+                    label.style.marginBottom = '2px';
+                }
+                const val = clone.querySelector('.meta-value');
+                if (val) {
+                    val.style.fontFamily = 'monospace';
+                    val.style.fontWeight = 'bold';
+                    val.style.color = '#c9d1d9';
+                }
+                
+                metaContainer.appendChild(clone);
+            });
+            container.appendChild(metaContainer);
+
+            // 5) Epoch Summary Table (Only if data exists)
+            if (currentStepsData && currentStepsData.length > 0) {
+                // Determine boundaries to summarize data per epoch
+                const epochMap = new Map();
+                
+                // Group data by epoch
+                currentStepsData.forEach(s => {
+                    if (!epochMap.has(s.epoch)) {
+                        epochMap.set(s.epoch, {
+                            epoch: s.epoch,
+                            startStep: s.step,
+                            endStep: s.step,
+                            totalLoss: 0,
+                            totalTokensPerSec: 0,
+                            entries: 0,
+                            finalAvgLoss: s.avg_loss,
+                            finalEma: s.ema
+                        });
+                    }
+                    const ep = epochMap.get(s.epoch);
+                    ep.endStep = s.step;
+                    ep.totalLoss += s.batch_loss;
+                    ep.totalTokensPerSec += s.tokens_per_sec;
+                    ep.entries++;
+                    ep.finalAvgLoss = s.avg_loss;
+                    ep.finalEma = s.ema;
+                });
+
+                // Create Table Element
+                const tableSectionTitle = document.createElement('h3');
+                tableSectionTitle.innerText = 'Epoch Summary Data';
+                tableSectionTitle.style.color = '#58a6ff';
+                tableSectionTitle.style.borderBottom = '1px solid #404040';
+                tableSectionTitle.style.paddingBottom = '8px';
+                tableSectionTitle.style.marginTop = '20px';
+                tableSectionTitle.style.marginBottom = '10px';
+                container.appendChild(tableSectionTitle);
+
+                const table = document.createElement('table');
+                table.style.width = '100%';
+                table.style.borderCollapse = 'collapse';
+                table.style.fontSize = '12px';
+                table.style.fontFamily = 'monospace';
+                table.style.color = '#c9d1d9';
+                table.style.textAlign = 'left';
+                table.style.marginBottom = '30px';
+
+                // Table Header
+                const thead = document.createElement('thead');
+                const headerRow = document.createElement('tr');
+                headerRow.style.background = '#282828';
+                headerRow.style.color = '#8b949e';
+                ['Epoch', 'Steps', 'Avg Loss', 'EMA', 'Avg Tokens/Sec'].forEach(text => {
+                    const th = document.createElement('th');
+                    th.innerText = text;
+                    th.style.padding = '8px 10px';
+                    th.style.borderBottom = '2px solid #58a6ff';
+                    headerRow.appendChild(th);
+                });
+                thead.appendChild(headerRow);
+                table.appendChild(thead);
+
+                // Table Body
+                const tbody = document.createElement('tbody');
+                let rowCount = 0;
+                for (const [epochNum, data] of epochMap.entries()) {
+                    const tr = document.createElement('tr');
+                    tr.style.borderBottom = '1px solid #30363d';
+                    if (rowCount % 2 !== 0) {
+                        tr.style.background = 'rgba(28, 34, 41, 0.4)';
+                    }
+                    
+                    const avgTps = Math.round(data.totalTokensPerSec / data.entries);
+                    const safeAvgLoss = typeof data.finalAvgLoss === 'number' ? data.finalAvgLoss.toFixed(4) : '--';
+                    const safeEma = typeof data.finalEma === 'number' ? data.finalEma.toFixed(4) : '--';
+                    
+                    const rowData = [
+                        `Epoch ${data.epoch}`,
+                        `${data.startStep} - ${data.endStep}`,
+                        safeAvgLoss,
+                        safeEma,
+                        avgTps.toString()
+                    ];
+
+                    rowData.forEach((text, i) => {
+                        const td = document.createElement('td');
+                        td.innerText = text;
+                        td.style.padding = '8px 10px';
+                        if (i === 0) td.style.fontWeight = 'bold'; // Highlight Epoch text
+                        tr.appendChild(td);
+                    });
+
+                    tbody.appendChild(tr);
+                    rowCount++;
+                }
+                table.appendChild(tbody);
+                container.appendChild(table);
+            }
+
+            const wrapper = document.createElement('div');
+            wrapper.style.position = 'absolute';
+            wrapper.style.left = '-9999px';
+            wrapper.appendChild(container);
+            document.body.appendChild(wrapper);
+
+            let safeName = document.getElementById('datasetName').innerText.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+            if(!safeName || safeName === '--') safeName = 'export';
+            
+            const opt = {
+                margin:       [10, 15, 10, 15], // top, left, bottom, right
+                filename:     `Training_Report_${safeName}.pdf`,
+                image:        { type: 'jpeg', quality: 0.98 },
+                html2canvas:  { scale: 2, useCORS: true, backgroundColor: '#0d1117' },
+                jsPDF:        { unit: 'mm', format: 'a4', orientation: 'landscape' }
+            };
+
+            try {
+                await html2pdf().set(opt).from(container).save();
+            } catch (e) {
+                console.error('Error generating PDF', e);
+                alert('Erro ao gerar o PDF.');
+            } finally {
+                document.body.removeChild(wrapper);
+                btn.innerText = originalText;
+                btn.disabled = false;
+            }
+        }
+
+        function renderChart(canvasId, labels, datasets) {
+            if (charts[canvasId]) {
+                charts[canvasId].data.labels = labels;
+                datasets.forEach((ds, i) => {
+                    charts[canvasId].data.datasets[i].data = ds.data;
+                    charts[canvasId].data.datasets[i].borderWidth = 1;
+                    // Garantimos que o dash esteja desativado no update
+                    charts[canvasId].data.datasets[i].borderDash = [];
+                });
+                charts[canvasId].update('none');
+                return;
+            }
+
+            const ctx = document.getElementById(canvasId).getContext('2d');
+            charts[canvasId] = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: labels,
+                    datasets: datasets.map(ds => ({
+                        label: ds.label,
+                        data: ds.data,
+                        borderColor: ds.color,
+                        borderWidth: 1,
+                        borderDash: [], // Linha sólida para todos
+                        fill: 'origin',
+                        tension: 0.2,
+                        pointRadius: 0
+                    }))
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    animation: false,
+                    scales: {
+                        x: { display: false },
+                        y: { beginAtZero: true, grid: { color: '#30363d' } }
+                    }
+                }
+            });
+        }
+    </script>
+</body>
+
+</html>

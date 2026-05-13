@@ -1,0 +1,31 @@
+{
+  "General": {
+    "InputSafetensors":     "./model/my_base_model/model.safetensors",
+    "OutputSafetensors":    "./model/my_base_model/model-instructed.safetensors",
+    "DatasetFile":          "./datasets/Alpaca_data.json",
+    "SafetensorsConfigFile": ""
+  },
+
+  "Transformer": {
+    "UseAbsolutePositionalEncoding": false,
+    "UseRoPE": true,
+    "Note": "Optional overrides from SafetensorsConfigFile",    
+    "MaxSeqLength": 1024
+  },
+
+  "Training": {
+    "LearningRate":           0.00005,
+    "LRDecayRate":            0.95,
+    "Epochs":                 3,
+    "BatchSize":              2,
+    "GradientClipNorm":       1.0,
+    "WeightDecay":            0.01,
+    "DropoutRate":            0.1,
+    "LossScaling":            1.0,
+    "UseGPUTraining":         true,
+    "UseGPULoss":             true,
+    "UseMixedPrecision":      false,
+    "CacheClearEveryNSteps":  100,
+    "SaveModelEveryEpoch":    true
+  }
+}

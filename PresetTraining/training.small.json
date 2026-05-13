@@ -1,0 +1,57 @@
+{
+  "General": {
+    "Description": "Small - Balanced model for learning tasks (~10M parameters)",
+    "LogLevel": "normal"
+  },
+  "Vocabulary": {
+    "MinFrequency": 3
+  },
+  "Dataset": {
+    "Note": "Sequence mode: Packed (stream) / Chunk / Truncate",
+    "SequenceMode": "Packed",
+    "ChunkLen": 256,
+    "ChunkStride": 128
+  },
+  "Embeddings": {
+    "VocabSize": 20000,
+    "EmbedDim": 256,
+    "MaxSeqLength": 256,
+    "Activation": "actGELU",
+    "BroadcastAxis": "baRow"
+  },
+  "Transformer": {
+    "NumHeads": 8,
+    "HiddenDim": 512,
+    "NumLayers": 4,
+    "UseRoPE": true,
+    "UseAbsolutePositionalEncoding": false
+  },
+  "Training": {
+    "UseGPUTraining": true,
+    "UseTrueBatch": true,
+    "IsolateBatchAttention": true,
+    "BatchSize": 32,
+	"GradientAccumulationSteps": 4,
+    "MicroBatchSize": 16,
+    "MicroBatchMaxTokens": 2048,
+    "GPUAutoBatchSize": false,
+    "Epochs": 10,
+    "LearningRate": 0.0005,
+    "WeightDecay": 0.01,
+    "Dropout": 0.1,
+    "GradientClipNorm": 1.0,
+    "ValidationSplit": 0.1,
+    "LogEveryNSteps": 25,
+    "SaveEveryNSteps": 500,
+    "EmaSpan": 50,
+    "EarlyStopping": {
+      "Enabled": true,
+      "Monitor": "val_loss",
+      "Mode": "min",
+      "MinDelta": 0.01,
+      "Patience": 3,
+      "MinEpochs": 3,
+      "RestoreBestWeights": true
+    }
+  }
+}

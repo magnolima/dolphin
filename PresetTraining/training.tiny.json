@@ -1,0 +1,48 @@
+{
+  "General": {
+    "Description": "Tiny - Lightweight model for quick experiments (~1M parameters)",
+    "LogLevel": "full"
+  },
+  "Vocabulary": {
+    "MinFrequency": 5
+  },
+  "Dataset": {
+    "Note": "Sequence mode: Packed (stream) / Chunk / Truncate",
+    "SequenceMode": "Chunk",
+    "ChunkLen": 128,
+    "ChunkStride": 64
+  },
+  "Embeddings": {
+    "VocabSize": 10000,
+    "EmbedDim": 128,
+    "MaxSeqLength": 128,
+    "Activation": "actGELU",
+    "BroadcastAxis": "baRow"
+  },
+  "Transformer": {
+    "NumHeads": 4,
+    "HiddenDim": 256,
+    "NumLayers": 3,
+    "UseRoPE": true,
+    "UseAbsolutePositionalEncoding": false
+  },
+  "Training": {
+    "UseGPUTraining": true,
+    "UseTrueBatch": true,
+    "IsolateBatchAttention": true,
+    "BatchSize": 16,
+	"GradientAccumulationSteps": 2,
+    "MicroBatchSize": 8,
+    "MicroBatchMaxTokens": 1024,
+    "GPUAutoBatchSize": false,
+    "Epochs": 5,
+    "LearningRate": 0.001,
+    "WeightDecay": 0.01,
+    "Dropout": 0.1,
+    "GradientClipNorm": 1.0,
+    "ValidationSplit": 0.1,
+    "LogEveryNSteps": 10,
+    "SaveEveryNSteps": 0,
+    "EmaSpan": 20
+  }
+}
