@@ -60,12 +60,11 @@ uses
 	pascalgpt.Model,
 	pascalgpt.Training,
 	pascalgpt.Training.Logger,
-	DataModule in 'DataModule.pas' {DM: TDataModule};
+	ParityProbe in 'ParityProbe.pas',
+	TrainerCheckpoint in 'TrainerCheckpoint.pas';
 
 const
 	MODEL_PATH = 'model';
-	SYSTEM_PROMPT = {$INCLUDE 'system_prompt_model_tunning.txt'};
-	LLM_DAS_MODEL = 'gpt-oss:20b-cloud';
 
 var
 	Dataset: TPascalGPTDataset;
@@ -78,7 +77,6 @@ var
 	TrainingConfig: TTrainingConfig;
 	Stopwatch: TStopwatch;
 	CudaAvailable: Boolean;
-	IsHealthDataset: Boolean;
 	Logger: TStringList;
 	ConfigFile: String;
 	TrainConfigFile: String;
@@ -86,12 +84,11 @@ var
 	VocabMinFrequency: Integer;
 	FullLogLevel: Boolean;
 	InterruptReceived: Boolean = False;
-	LNumHeads: Integer = 4;
-	LEmbedDim: Integer = 128;
-	LMaxSeqLength: Integer = 128;
-	LNumLayers: Integer = 4;
-	LDropoutRate: Single = 0.0;
-	LInitScale: Single = 0.02;
+	NonInteractive: Boolean = False; // -y : never wait for console input
+	ResumeFromCache: Boolean = False; // -resume : reuse cached embeddings/sequences without asking
+	ProbeSequences: TArray<TArray<Integer>>; // Phase 0 parity probe input (picked from validation data)
+	ResumeCheckpoint: Boolean = False; // S9: this run continues from model\<dataset>\cache\checkpoint.bin
+	ResumeInfo: TCheckpointInfo;
 
 procedure DisplayHelp;
 begin
@@ -102,6 +99,8 @@ begin
 	Writeln('  -c <file>       Load configuration from JSON file (default: config.json)');
 	Writeln('  -train <file>   Load training configuration overrides from JSON file');
 	Writeln('  -listgpu        List available CUDA GPUs and exit');
+	Writeln('  -y              Non-interactive: never prompt (new run unless -resume, no logserver)');
+	Writeln('  -resume         Continue this dataset''s interrupted run (model\<dataset>\cache\checkpoint.bin) without asking');
 	Writeln('');
 	Writeln('Example:');
 	Writeln('  PascalGPT_Demo.exe -c config.debug.json -train config.train.json dataset.txt');
@@ -132,7 +131,14 @@ begin
 	end;
 end;
 
-procedure CreateModelPath;
+function CheckpointPath: string;
+begin
+	Result := TPath.Combine(TPascalGPTStorage.CacheDir, CHECKPOINT_FILE);
+end;
+
+// Overwrite = new run: the model folder keeps the config of the run that produced it, so a later
+// resume rebuilds exactly that model.
+procedure CreateModelPath(Overwrite: Boolean = False);
 var
 	destconfig: string;
 begin
@@ -142,11 +148,67 @@ begin
 	// this is due config.json into the model is already the expected file name for the safetensor
 	ForceDirectories(ModelPath);
 	destconfig := TPath.Combine(ModelPath, Dataset.DatasetName + '.json');
-	if not FileExists(destconfig) then
-		TFile.Copy(ConfigFile, destconfig);
+	if not SameFileName(ExpandFileName(ConfigFile), ExpandFileName(destconfig)) then
+		if Overwrite or not FileExists(destconfig) then
+			TFile.Copy(ConfigFile, destconfig, True);
 	// default is the same but for continuation to training we should use the configuration model
 	// into the folder
 	ConfigFile := destconfig;
+end;
+
+// Phase 3: Hugging Face files. tokenizer.json (+ vocab.json/merges.txt, tokenizer configs) from the BPE
+// processor, Dolphin's own ids for sample texts (tokenizer_probe.json, checked by
+// Demos\trainer\parity\hf_check.py) and the modeling code that config.json's auto_map points to.
+procedure ExportHFFiles(const OutDir: string);
+const
+	HF_FILES: array [0 .. 1] of string = ('configuration_pascalgpt.py', 'modeling_pascalgpt.py');
+var
+	Duplicates, i, Step: Integer;
+	Samples: TArray<string>;
+	SrcDir, FileName: string;
+begin
+	if not Assigned(Vocabulary) or not Assigned(Vocabulary.BPEProcessor) then
+	begin
+		AddToLog('* HF export skipped: no BPE vocabulary in memory');
+		Exit;
+	end;
+	Duplicates := Vocabulary.BPEProcessor.ExportHFTokenizer(OutDir, TransformerConfig.MaxSeqLength);
+	if Duplicates > 0 then
+		AddToLog(Format('* WARNING: %d token ids duplicate the bytes of another id and are missing from tokenizer.json',
+			[Duplicates]));
+	AddToLog('* Exported HF tokenizer: tokenizer.json, tokenizer_config.json, special_tokens_map.json, vocab.json, merges.txt');
+
+	Samples := nil;
+	if Assigned(Dataset) and (Dataset.ExampleCount > 0) then
+	begin
+		Step := Dataset.ExampleCount div 300;
+		if Step < 1 then
+			Step := 1;
+		i := 0;
+		while (i < Dataset.ExampleCount) and (Length(Samples) < 300) do
+		begin
+			Samples := Samples + [Dataset.GetExample(i).Text];
+			Inc(i, Step);
+		end;
+	end;
+	try
+		RunTokenizerProbe(Vocabulary, Samples, OutDir,
+			procedure(const Msg: string)
+			begin
+				AddToLog(Msg);
+			end);
+	except
+		on E: Exception do
+			AddToLog('* Tokenizer probe failed: ' + E.ClassName + ': ' + E.Message);
+	end;
+
+	// build_trainer.bat copies Python\hf\*.py to <exe folder>\hf
+	SrcDir := TPath.Combine(ExtractFilePath(ParamStr(0)), 'hf');
+	for FileName in HF_FILES do
+		if FileExists(TPath.Combine(SrcDir, FileName)) then
+			TFile.Copy(TPath.Combine(SrcDir, FileName), TPath.Combine(OutDir, FileName), True)
+		else
+			AddToLog('* HF modeling file not found (run build_trainer.bat): ' + TPath.Combine(SrcDir, FileName));
 end;
 
 function PrepareCorpusPipeline: Boolean;
@@ -160,8 +222,6 @@ begin
 	end
 	else
 	begin
-		Stopwatch.Start;
-
 		if FileExists(DatasetFilename) then
 		begin
 
@@ -171,7 +231,7 @@ begin
 				 + TPath.DirectorySeparatorChar;
 			//
 
-			CreateModelPath();
+			CreateModelPath(True);
 
 			// init logger for console visualization - this will be overwrited when the train itself starts
 			// but prevent the console get a blank page
@@ -217,11 +277,10 @@ begin
 	AddToLog(Format('Dataset stats: samples=%d | vocab_types=%d | tokens=%d', [Dataset.ExampleCount, Dataset.UniqueWords,
 		 Dataset.TotalWords]));
 
-	AddToLog(' -> Building vocabulary');
-	var
-		MinFrequency: Integer := 0; // 0 = exaustive run / 1 = strict / 2 ... well, this affects the merge
-
-	Vocabulary := TPascalGPTVocabulary.CreateFromDataset(Dataset, MinFrequency, EmbeddingConfig.VocabSize);
+	// S6: Vocabulary.MinFrequency from the config (it used to be ignored: always 0). Pairs seen fewer
+	// times are not merged; 0 = merge until the vocabulary target is reached.
+	AddToLog(Format(' -> Building vocabulary (MinFrequency %d)', [VocabMinFrequency]));
+	Vocabulary := TPascalGPTVocabulary.CreateFromDataset(Dataset, VocabMinFrequency, EmbeddingConfig.VocabSize);
 
 	// Early exit for TokenizerOnly objective
 	if TrainingConfig.TrainingObjective = toTokenizerOnly then
@@ -229,29 +288,14 @@ begin
 		AddToLog('');
 		AddToLog('Training objective reached: TokenizerOnly');
 		AddToLog('Exporting tokenizer files...');
-		TPascalGPTStorage.ExportHFVocabMerges(ModelPath);
-		AddToLog('Exported: vocab.json, merges.txt');
+		ExportHFFiles(ModelPath);
 		AddToLog('Pipeline terminated successfully.');
 		AddToLog('=================================');
 		Result := True;
 		exit;
 	end;
 
-	// For sentence embeddings: skip corpus processing, just load pairs
-	if TrainingConfig.TrainingObjective = toSentenceEmbeddings then
-	begin
-		AddToLog('');
-		AddToLog('Training objective: Sentence Embeddings');
-		AddToLog(Format('Loading sentence pairs from: %s', [DatasetFilename]));
-
-		// Pairs will be loaded in TrainingModel() when needed
-		// Just set up basic dataset name for model path
-		Dataset.DatasetName := ExtractFileName(DatasetFilename);
-		Dataset.DatasetName := StringReplace(Dataset.DatasetName, TPath.GetExtension(Dataset.DatasetName), '', []);
-
-		// Result := True; // REMOVED: Correction for Issue in ValidateEmbeddings() line 613, FWeights are not initialized.
-		// Exit;
-	end;
+	// Sentence embeddings still build the vocabulary and embeddings here; the pairs are loaded in TrainingModel
 
 	AddToLog(' -> Creating embeddings');
 	// Embeddings configuration
@@ -269,12 +313,38 @@ begin
 	Result := True;
 end;
 
-function CheckForEmbeddingsExists: Boolean;
+// Resume this dataset's interrupted run when its checkpoint matches (asks unless -y/-resume); otherwise
+// clear this model's cache. True = resuming (vocabulary, embeddings and configs reloaded).
+function TryResumeRun: Boolean;
 var
 	LEmbeddingConfig: TEmbeddingConfig;
+	MetaJSON, WhyNot: string;
+	Saved: TCheckpointInfo;
 begin
 	Result := False;
-	if TPascalGPTStorage.VerifyCachedEmbeddings(LEmbeddingConfig) then
+	ResumeCheckpoint := False;
+	// S9: the cache folder is this model's own (model\<dataset>\cache\). A run resumes only from a
+	// checkpoint that belongs to it; otherwise this model's cache is wiped and the run starts from zero.
+	WhyNot := '';
+	if not TPascalGPTStorage.VerifyCachedEmbeddings(LEmbeddingConfig) then
+		WhyNot := 'no cached run'
+	else if not (TPascalGPTModel.ReadCheckpointMeta(CheckpointPath, MetaJSON) and
+		TCheckpointInfo.FromJSON(MetaJSON, Saved)) then
+		WhyNot := 'no checkpoint (the previous run completed, or stopped before its first save)'
+	else if not FileExists(LEmbeddingConfig.Source) then
+		WhyNot := 'its dataset file is gone (' + LEmbeddingConfig.Source + ')'
+	else if LEmbeddingConfig.EmbedDim <> EmbeddingConfig.EmbedDim then
+		WhyNot := Format('EmbedDim changed in the config (cache %d, config %d)', [LEmbeddingConfig.EmbedDim,
+			EmbeddingConfig.EmbedDim])
+	else
+		WhyNot := CheckpointMismatch(Saved, CheckpointIdentity(DatasetFilename, LEmbeddingConfig, TransformerConfig,
+			TrainingConfig.Epochs));
+	if WhyNot <> '' then
+	begin
+		if WhyNot <> 'no cached run' then
+			Writeln('Cached run for this dataset can''t be resumed: ' + WhyNot + '.');
+	end
+	else
 	begin
 		Writeln('Existing embeddings found.');
 		Writeln('  VocabSize: ', LEmbeddingConfig.VocabSize);
@@ -285,28 +355,29 @@ begin
 		Writeln('  InitScale: ', Format('%0.5f', [LEmbeddingConfig.InitScale]));
 		Writeln('  Source: ', LEmbeddingConfig.Source);
 		Writeln('  ModelStage: ', LEmbeddingConfig.ModelStage);
+		Writeln(Format('  Checkpoint: epoch %d/%d, step %d (%s, saved %s)', [Saved.Epoch, Saved.Epochs,
+			Saved.NextBatch + 1, Saved.Reason, Saved.SavedAt]));
 		Writeln('');
-		Write('Continue for Model and Training (yes)? (Y/N) ');
 		var
 			resp: string := 'Y';
-		Readln(resp);
-		if resp.IsEmpty then
-			resp := 'Y';
+		if NonInteractive or ResumeFromCache then
+		begin
+			resp := IfThen(ResumeFromCache, 'Y', 'N');
+			Writeln('Resume this run (yes)? (Y/N) ' + resp + ' [from command line]');
+		end
+		else
+		begin
+			Write('Resume this run (yes)? (Y/N) ');
+			Readln(resp);
+			if resp.IsEmpty then
+				resp := 'Y';
+		end;
 		if SameText(resp, 'Y') then
 		begin
 			// Set parameters from cached information - copy FIRST, then set flags
 			EmbeddingConfig := LEmbeddingConfig;
 			EmbeddingConfig.LoadFromCache := True; // load trained embeddings
 			EmbeddingConfig.LoadDictionary := True; // load token dictionary
-
-			// Load the original dataset for training
-			if not FileExists(LEmbeddingConfig.Source) then
-			begin
-				Writeln(Format('Error: Original dataset file not found: %s', [LEmbeddingConfig.Source]));
-				Writeln('Cannot proceed with training without the dataset.');
-				Result := False;
-				exit;
-			end;
 
 			// When loading from cache, skip text file processing entirely
 			// We only need DatasetName (for logging) - sequences are cached
@@ -321,7 +392,15 @@ begin
 			// ConfigFile here already has a diferent path and name set in CreateModelPath
 			LoadConfigurations(ConfigFile, TrainConfigFile, EmbeddingConfig, TransformerConfig, TrainingConfig, VocabMinFrequency,
 				FullLogLevel);
-      AddToLog('Reloaded configuration from: '+ConfigFile);
+			AddToLog('Reloaded configuration from: ' + ConfigFile);
+			// The config holds the vocabulary *target*; the cache holds the real one. Keep the cached
+			// fields, or the embeddings load with the wrong shape.
+			EmbeddingConfig.VocabSize := LEmbeddingConfig.VocabSize;
+			EmbeddingConfig.Source := LEmbeddingConfig.Source;
+			EmbeddingConfig.LoadFromCache := True;
+			EmbeddingConfig.LoadDictionary := True;
+			ResumeCheckpoint := True;
+			ResumeInfo := Saved;
 
 			AddToLog(Format(' - Using cached data for: %s', [Dataset.DatasetName]));
 
@@ -345,59 +424,16 @@ begin
 			begin
 				AddToLog('Warning: Vocabulary not loaded from embeddings cache');
 			end;
-			// Preserve fields from the loaded config before recreating - pushes
-			var
-			LUseBias := TransformerConfig.UseBias;
-			var
-			LUseRoPE := TransformerConfig.UseRoPE;
-			var
-			LUseAbsolutePositionalEncoding := TransformerConfig.UseAbsolutePositionalEncoding;
-			var
-			LHiddenDim := TransformerConfig.HiddenDim; // Preserve the exact value from config.json
-
-			TransformerConfig := TTransformerConfig.Create(EmbeddingConfig.EmbedDim, // EmbedDim
-				 LNumHeads, // NumHeads
-				 LHiddenDim, // HiddenDim - exact value from config, not EmbedDim*4
-				 EmbeddingConfig.MaxSeqLength, // MaxSeqLength
-				 LNumLayers, // NumLayers
-				 EmbeddingConfig.ActivationType,
-				 Logger);
-			// and pops
-			TransformerConfig.UseRoPE := LUseRoPE;
-			TransformerConfig.UseAbsolutePositionalEncoding := LUseAbsolutePositionalEncoding;
-			TransformerConfig.UseBias := LUseBias;
-			// Keep APE/RoPE coherent even when embedding metadata comes from cache.
-			if TransformerConfig.UseRoPE then
-			begin
-				TransformerConfig.UseAbsolutePositionalEncoding := False;
-				EmbeddingConfig.UseAbsolutePositionalEncoding := False;
-			end
-			else if not TransformerConfig.UseAbsolutePositionalEncoding then
-			begin
-				// Smart fallback:
-				// both disabled => prefer RoPE only when head dim supports pairwise rotation.
-				if (TransformerConfig.NumHeads > 0) and ((EmbeddingConfig.EmbedDim mod TransformerConfig.NumHeads) = 0) and
-					 (((EmbeddingConfig.EmbedDim div TransformerConfig.NumHeads) mod 2) = 0) then
-				begin
-					TransformerConfig.UseRoPE := True;
-					TransformerConfig.UseAbsolutePositionalEncoding := False;
-					EmbeddingConfig.UseAbsolutePositionalEncoding := False;
-				end
-				else
-				begin
-					TransformerConfig.UseAbsolutePositionalEncoding := True;
-					EmbeddingConfig.UseAbsolutePositionalEncoding := True;
-				end;
-			end
-			else
-				EmbeddingConfig.UseAbsolutePositionalEncoding := TransformerConfig.UseAbsolutePositionalEncoding;
+			// F29: TransformerConfig is the reloaded one as is. It used to be rebuilt here with
+			// TTransformerConfig.Create(...), which reset UsePreNorm, UseCausalMask, FFInitScale and DropoutRate
+			// to defaults and switched a no-positional-encoding config to RoPE, so a resumed run could train a
+			// different architecture than the one it started.
 			Result := True;
 			exit;
 		end;
-		Writeln('Resetting current dataset information. Starting new process.');
-	end
-	else
-		Writeln('No existing embedding data found. Starting new process.');
+		Writeln('Resume declined. Starting a new run.');
+	end;
+	Writeln('Starting from zero: this model''s cache is cleared (' + TPascalGPTStorage.CacheDir + ').');
 	TPascalGPTStorage.ResetCachedDatabases;
 	TPascalGPTStorage.TryCreateEmbeddingCache(EmbeddingConfig);
 	EmbeddingConfig.LoadFromCache := False;
@@ -439,40 +475,10 @@ begin
 	end;
 end;
 
-{$IFDEF LLMTUNNING}
-
-function LLMFallback(const Prompt: string): string;
-begin
-	Writeln('');
-	Writeln('--- LLM Optimizer Triggered ---');
-
-	// DM.LLMOptimizer.SystemPrompt.Add(SYSTEM_PROMPT);
-	Writeln('Waiting for LLM (' + DM.LLMOptimizer.Model + ') response...');
-	// Capture the JSON result from the LLM
-	DM.LLMOptimizer.AddMessage(SYSTEM_PROMPT, 'system');
-	Result := DM.LLMOptimizer.AddMessageAndRun(Prompt, 'user', []);
-
-	Writeln('--- LLM Optimizer Response ---');
-	Writeln(Result);
-	Writeln('------------------------------');
-	Writeln('');
-end;
-{$ENDIF}
-
 procedure TrainingModel();
 var
 	TrainData, ValData: TArray<TArray<Integer>>;
 	trainer: TPascalGPTTrainer;
-
-	function SafeMaxSeqLen: Integer;
-	begin
-		// Prefer model's configured maximum. If not available, fall back to 128.
-{$IF DECLARED(TransformerConfig)}
-		Result := TransformerConfig.MaxSeqLength;
-{$ELSE}
-		Result := 128;
-{$IFEND}
-	end;
 
 // Build training/validation sequences from the real dataset using BPE tokens
 	procedure PrepareTrainingData(const ValidationSplit: Single);
@@ -511,7 +517,7 @@ var
 		begin
 			EffectiveChunkLen := TrainingConfig.ChunkLen;
 			if EffectiveChunkLen <= 0 then
-				EffectiveChunkLen := SafeMaxSeqLen; // default to MaxSeqLength
+				EffectiveChunkLen := TransformerConfig.MaxSeqLength; // default to MaxSeqLength
 
 			EffectiveChunkStride := TrainingConfig.ChunkStride;
 			if EffectiveChunkStride <= 0 then
@@ -521,8 +527,8 @@ var
 		end
 		else
 		begin
-			EffectiveChunkLen := SafeMaxSeqLen;
-			EffectiveChunkStride := SafeMaxSeqLen;
+			EffectiveChunkLen := TransformerConfig.MaxSeqLength;
+			EffectiveChunkStride := TransformerConfig.MaxSeqLength;
 		end;
 
 		// Step 1: Create shuffled indices (reproducible with seed)
@@ -536,7 +542,7 @@ var
 
 		// Step 3: Sanitize sequences separately for Train and Val (with interrupt support)
 		AddToLog(' - Sanitizing training sequences...');
-		SanitizeSequencesByIndex(Dataset, Vocabulary, SafeMaxSeqLen, TrainIdx, TrainData, AggTrain,
+		SanitizeSequencesByIndex(Dataset, Vocabulary, TransformerConfig.MaxSeqLength, TrainIdx, TrainData, AggTrain,
 			 TrainingConfig.SequenceMode, EffectiveChunkLen, EffectiveChunkStride, 5000, AddToLog,
 			function: Boolean
 			begin
@@ -550,7 +556,7 @@ var
 		end;
 
 		AddToLog(' - Sanitizing validation sequences...');
-		SanitizeSequencesByIndex(Dataset, Vocabulary, SafeMaxSeqLen, ValIdx, ValData, AggVal, TrainingConfig.SequenceMode,
+		SanitizeSequencesByIndex(Dataset, Vocabulary, TransformerConfig.MaxSeqLength, ValIdx, ValData, AggVal, TrainingConfig.SequenceMode,
 			 EffectiveChunkLen, EffectiveChunkStride, 5000, AddToLog,
 			function: Boolean
 			begin
@@ -582,21 +588,8 @@ begin
 	AddToLog(Format(' >> GradientClipNorm: %.3f', [TrainingConfig.GradientClipNorm]));
 	AddToLog(Format(' >> LogEveryNSteps: %d', [TrainingConfig.LogEveryNSteps]));
 
-	// Show parameter overrides dynamically against the original variables parsed from JSON
-	if SafeMaxSeqLen <> LMaxSeqLength then
-		AddToLog(Format(' >> MaxSeqLength: %d -> now is %d', [LMaxSeqLength, SafeMaxSeqLen]))
-	else
-		AddToLog(Format(' >> MaxSeqLength (eff.): %d', [SafeMaxSeqLen]));
-
-	if TransformerConfig.EmbedDim <> LEmbedDim then
-		AddToLog(Format(' >> EmbedDim: %d -> now is %d', [LEmbedDim, TransformerConfig.EmbedDim]))
-	else
-		AddToLog(Format(' >> EmbedDim (eff.): %d', [TransformerConfig.EmbedDim]));
-
-	if TransformerConfig.HiddenDim <> (LEmbedDim * 4) then
-		AddToLog(Format(' >> HiddenDim: Configured %d -> now is %d', [LEmbedDim * 4, TransformerConfig.HiddenDim]))
-	else
-		AddToLog(Format(' >> HiddenDim (eff.): %d', [TransformerConfig.HiddenDim]));
+	AddToLog(Format(' >> MaxSeqLength: %d | EmbedDim: %d | HiddenDim: %d', [TransformerConfig.MaxSeqLength,
+		TransformerConfig.EmbedDim, TransformerConfig.HiddenDim]));
 
 	if Dataset.Examples.Count > 0 then
 		AddToLog(Format(' >> Examples: %d', [Dataset.Examples.Count]))
@@ -604,29 +597,28 @@ begin
 		AddToLog(' >> Examples: (from cache)');
 	AddToLog(Format(' >> ValidationSplit: %.2f', [TrainingConfig.ValidationSplit]));
 	AddToLog(Format(' >> VocabSize (eff.): %d', [Vocabulary.Size]));
-{$IF DECLARED(TTrainingConfig.LRDecayRate)}
 	AddToLog(Format(' >> LRDecayRate: %.3f', [TrainingConfig.LRDecayRate]));
-{$IFEND}
 	// Build TrainData / ValData from real dataset tokens
 	AddToLog('');
-	if not IsHealthDataset then
+	var
+	Loaded := False;
+	if EmbeddingConfig.LoadFromCache then
+		Loaded := TPascalGPTStorage.LoadTrainingSequences(TrainData, ValData);
+	if not Loaded then
 	begin
-		var
-		Loaded := False;
-		if EmbeddingConfig.LoadFromCache then
-			Loaded := TPascalGPTStorage.LoadTrainingSequences(TrainData, ValData);
+		PrepareTrainingData(TrainingConfig.ValidationSplit);
+		AddToLog('* Caching sanitized sequences...');
+		TPascalGPTStorage.StoreTrainingSequences(TrainData, ValData);
+	end
+	else
+		AddToLog(Format('* Cached sequences loaded: %d train, %d val', [Length(TrainData), Length(ValData)]));
+	AddToLog('');
+	// Phase 0: keep a few held-out sequences (different lengths) for the post-export parity probe
+	if Length(ValData) > 0 then
+		ProbeSequences := PickProbeSequences(ValData, 4, 8)
+	else
+		ProbeSequences := PickProbeSequences(TrainData, 4, 8);
 
-		if not Loaded then
-		begin
-			PrepareTrainingData(TrainingConfig.ValidationSplit);
-			AddToLog('* Caching sanitized sequences...');
-			TPascalGPTStorage.StoreTrainingSequences(TrainData, ValData);
-		end
-		else
-			AddToLog(Format('* Cached sequences loaded: %d train, %d val', [Length(TrainData), Length(ValData)]));
-
-		AddToLog('');
-	end;
 	AddToLog(Format('* Training Started with data size: %d', [Length(TrainData)]));
 
 	// Set dataset name for training logger
@@ -641,77 +633,71 @@ begin
 	// Note: Callbacks is a record property, so we must read-modify-write
 	var
 	LCallbacks := trainer.Callbacks;
+	// Test hook: DOLPHIN_STOP_AFTER_STEPS=N behaves like Ctrl+C after N training steps (resume tests)
+	var
+	StopAfter := StrToIntDef(GetEnvironmentVariable('DOLPHIN_STOP_AFTER_STEPS'), 0);
+	var
+	StepsSeen := 0;
 	LCallbacks.ShouldStop := function: Boolean
 		begin
+			Inc(StepsSeen);
+			if (StopAfter > 0) and (StepsSeen = StopAfter) and not InterruptReceived then
+			begin
+				Writeln(Format('*** DOLPHIN_STOP_AFTER_STEPS=%d reached - stopping as if Ctrl+C', [StopAfter]));
+				InterruptReceived := True;
+			end;
 			Result := InterruptReceived;
 		end;
 
 	LCallbacks.OnEpochEnd :=
 		procedure(Epoch: Integer; AvgLoss: Double)
+		var
+			LTempWeights: TDoubleMatrix;
 		begin
-			// The OnBatchEnd already handles caching if SaveEveryNSteps is active, 
-			// but we keep this here as a guaranteed snapshot per Epoch if needed or if SaveEveryNSteps=0
-			if TrainingConfig.SaveEveryNSteps = 0 then
+			// Snapshot of the trained embeddings (FP64 master; the FP16 copy is only synced at the end)
+			if Assigned(Embeddings.MasterWeights) then
+				TPascalGPTStorage.StoreEmbeddingsToCache(EmbeddingConfig, Vocabulary.TokenDictionary, Embeddings.MasterWeights)
+			else
 			begin
-				var
 				LTempWeights := Embeddings.Weights.ToDoubleMatrix;
 				try
 					TPascalGPTStorage.StoreEmbeddingsToCache(EmbeddingConfig, Vocabulary.TokenDictionary, LTempWeights);
 				finally
 					LTempWeights.Free;
 				end;
-				AddToLog(Format(' * Exporting embeddings epoch %d to NPY', [Epoch]));
-				TPascalGPTStorage.ExportEmbeddingsToNPY(ModelPath + 'Embeddings.npy');
 			end;
+			AddToLog(Format(' * Exporting embeddings epoch %d to NPY', [Epoch]));
+			TPascalGPTStorage.ExportEmbeddingsToNPY(ModelPath + 'Embeddings.npy');
 		end;
 
-	LCallbacks.OnBatchEnd :=
-		procedure(Epoch, Batch: Integer; Loss: Double)
+	// S9: resume checkpoint (weights + position) into this model's cache folder
+	LCallbacks.OnCheckpoint :=
+		procedure(Epoch, NextBatch: Integer; Reason: string)
+		var
+			Info: TCheckpointInfo;
+			SW: TStopwatch;
 		begin
-			if (TrainingConfig.SaveEveryNSteps > 0) and (Batch > 0) and ((Batch mod TrainingConfig.SaveEveryNSteps) = 0) then
-			begin
-				var
-				LTempWeights := Embeddings.Weights.ToDoubleMatrix;
-				try
-					TPascalGPTStorage.StoreEmbeddingsToCache(EmbeddingConfig, Vocabulary.TokenDictionary, LTempWeights);
-				finally
-					LTempWeights.Free;
-				end;
-				AddToLog(Format(' * Exporting embeddings epoch %d step %d to NPY', [Epoch, Batch]));
-				TPascalGPTStorage.ExportEmbeddingsToNPY(ModelPath + 'Embeddings.npy');
-
-				// Skip saving safetensors if the objective is just sentence embeddings
-				if TrainingConfig.TrainingObjective <> toSentenceEmbeddings then
-				begin
-					AddToLog(Format(' * Exporting model safetensors epoch %d step %d', [Epoch, Batch]));
-
-				var
-					Filename := MakeSafeTensorsName(Dataset.DatasetName, TDType.dtF32);
-					Filename := Model.SaveSafetensors(Model.ModelPath + Filename);
-
-				SaveConfigJSONSaveTensors(Model.ModelPath + 'config.json', EmbeddingConfig, TransformerConfig);
-
-				end;
+			Info := CheckpointIdentity(DatasetFilename, EmbeddingConfig, TransformerConfig, TrainingConfig.Epochs);
+			Info.Epoch := Epoch;
+			Info.NextBatch := NextBatch;
+			Info.Reason := Reason;
+			SW := TStopwatch.StartNew;
+			try
+				Model.SaveCheckpoint(CheckpointPath, Info.ToJSON);
+				AddToLog(Format(' * Checkpoint saved (%s): resume at epoch %d step %d [%.2f s]', [Reason, Epoch, NextBatch + 1,
+					SW.Elapsed.TotalSeconds]));
+			except
+				on E: Exception do
+					AddToLog(' * Checkpoint save failed: ' + E.Message);
 			end;
 		end;
 
-{$IFDEF LLMTUNNING}
-	if TrainingConfig.UseLLMOptimizer then
-	begin
-		AddToLog('');
-		AddToLog('* Starting local LLM with model: "' + LLM_DAS_MODEL + '", please wait... ');
-		AddToLog('');
-		DM := TDM.Create(nil);
-		DM.LLMOptimizer.Model := LLM_DAS_MODEL;
-		LCallbacks.OnLLMOptimize := TLLMOptimizeCallback(
-			function(const Prompt: string): string
-			begin
-				Result := LLMFallback(Prompt);
-			end);
-
-	end;
-{$ENDIF}
 	trainer.Callbacks := LCallbacks;
+	if ResumeCheckpoint then
+	begin
+		trainer.ResumeEpoch := ResumeInfo.Epoch;
+		trainer.ResumeBatch := ResumeInfo.NextBatch;
+	end;
 
 	try
 		// Route based on training objective
@@ -746,77 +732,100 @@ procedure CopyCaches(const Filename, ModelFolder: String);
 var
 	DestPath: string;
 begin
-	if FileExists(Filename) then
+	if FileExists(TPascalGPTStorage.DBFile(Filename)) then
 	begin
 		DestPath := TPath.Combine(ModelFolder, Filename);
 		DestPath := StringReplace(DestPath, '.cached', PASCALGPT_RAW_EXT, []);
 		if FileExists(DestPath) then
 			TFile.Delete(DestPath);
-		TFile.Copy(Filename, DestPath);
+		TFile.Copy(TPascalGPTStorage.DBFile(Filename), DestPath);
+	end;
+end;
+
+// Export after training (completed or interrupted): embeddings cache/NPY, model.safetensors + config.json,
+// HF files, and the parity probe (Dolphin's own logits for held-out sequences, checked by
+// Demos\trainer\parity\parity_check.py).
+procedure ExportTrainedModel;
+begin
+	AddToLog('Updating embedding cache and exporting NPY...');
+	TPascalGPTStorage.UpdateCachedEmbeddingsMeta(EmbeddingConfig);
+	var
+	LTempWeights := Embeddings.Weights.ToDoubleMatrix;
+	try
+		TPascalGPTStorage.StoreEmbeddingsToCache(EmbeddingConfig, Vocabulary.TokenDictionary, LTempWeights);
+	finally
+		LTempWeights.Free;
+	end;
+	TPascalGPTStorage.ExportEmbeddingsToNPY(ModelPath + 'Embeddings.npy');
+
+	AddToLog('Exporting to Safetensors...');
+
+	// 'model.safetensors' is the only name transformers' from_pretrained loads (and what the
+	// runner and finetuner demos look for); float32 is recorded in config.json's torch_dtype.
+	var
+	Filename := Model.SaveSafetensors(Model.ModelPath + 'model.safetensors');
+
+	SaveConfigJSONSaveTensors(Model.ModelPath + 'config.json', EmbeddingConfig, TransformerConfig);
+	ExportHFFiles(Model.ModelPath); // again at the end: a resumed run may not have passed step 4.2
+
+	if Filename <> '' then
+		AddToLog(Format('* Model saved successfully: "%s"', [Filename]));
+
+	// Phase 0: dump Dolphin's own logits/loss for held-out sequences next to the exported model,
+	// so Demos\trainer\parity\parity_check.py can compare them against an independent reference.
+	if (Filename <> '') and (TrainingConfig.TrainingObjective <> toSentenceEmbeddings) and (Length(ProbeSequences) > 0) then
+	begin
+		try
+			RunParityProbe(Model, ProbeSequences, Model.ModelPath, ExtractFileName(Filename),
+				procedure(const Msg: string)
+				begin
+					AddToLog(Msg);
+				end);
+		except
+			on E: Exception do
+				AddToLog('* Parity probe failed: ' + E.ClassName + ': ' + E.Message);
+		end;
 	end;
 end;
 
 procedure GenerateModelAndTraining(ALoadFromCache: Boolean);
 begin
-
-{$IFDEF DEBUG}
-	if Assigned(Vocabulary) and Assigned(Vocabulary.BPEProcessor) then
-	begin
-		AddToLog('Testing BPE Vocabulary encoding/decoding');
-		var
-		Str := 'PascalGPT testing encoding.';
-		AddToLog(Format('Encoding: %s', [Str]));
-		var
-		BPETest := Vocabulary.BPEProcessor.Encode(Str);
-		var
-			codedStr: string := '';
-
-		for var sToken in BPETest do
-			codedStr := codedStr + '["' + IntToStr(sToken) + '"] ';
-
-		AddToLog('BPE string encoded: ' + codedStr);
-		AddToLog('BPE string decoded: ' + Vocabulary.BPEProcessor.Decode(BPETest));
-	end
-	else
-		AddToLog('Skipping BPE test (Vocabulary loaded from cache).');
-{$ENDIF}
 	AddToLog('=== Building full PascalGPT model... ===');
 
 	EmbeddingConfig.LoadFromCache := ALoadFromCache;
 
 	Model := TPascalGPTModel.Create(TransformerConfig, EmbeddingConfig, Vocabulary, Embeddings);
+	// F17: the model owns its embedding layer. On resume it adopts the cached Embeddings object; on a
+	// new run it builds its own, and the pipeline's copy is never trained (saving that copy put
+	// untrained values in embeddings.db and Embeddings.npy). From here on Embeddings is the model's
+	// layer and is freed by the model, never here.
+	if Model.EmbeddingLayer <> Embeddings then
+		Embeddings.Free;
+	Embeddings := Model.EmbeddingLayer;
 	Model.ModelPath := ModelPath;
 	try
 		Model.ShowStatistics;
+		// S9: continue from the checkpoint (weights; the position is passed to the trainer)
+		if ResumeCheckpoint then
+		begin
+			if not Model.LoadCheckpoint(CheckpointPath) then
+				raise Exception.Create('Checkpoint does not match this model; run again without -resume to start from zero.');
+			AddToLog(Format('* Weights restored from %s (epoch %d, step %d)', [CheckpointPath, ResumeInfo.Epoch,
+				ResumeInfo.NextBatch + 1]));
+		end;
 		//
 		// Train...
 		TrainingModel();
+		// A completed run has nothing to resume: drop its checkpoint so the next run starts from zero
+		if (not InterruptReceived) and FileExists(CheckpointPath) then
+		begin
+			TFile.Delete(CheckpointPath);
+			AddToLog('* Run complete: checkpoint removed.');
+		end;
 		//
-		// Save model on completion or graceful interrupt (after safe-point stop)
 		if InterruptReceived then
 			AddToLog('*** Training interrupted - saving current model state...');
-
-		AddToLog('Updating embedding cache and exporting NPY...');
-		TPascalGPTStorage.UpdateCachedEmbeddingsMeta(EmbeddingConfig);
-		var
-		LTempWeights := Embeddings.Weights.ToDoubleMatrix;
-		try
-			TPascalGPTStorage.StoreEmbeddingsToCache(EmbeddingConfig, Vocabulary.TokenDictionary, LTempWeights);
-		finally
-			LTempWeights.Free;
-		end;
-		TPascalGPTStorage.ExportEmbeddingsToNPY(ModelPath + 'Embeddings.npy');
-
-		AddToLog('Exporting to Safetensors...');
-
-		var
-		Filename := MakeSafeTensorsName(Dataset.DatasetName, TDType.dtF32);
-		Filename := Model.SaveSafetensors(Model.ModelPath + Filename);
-
-		SaveConfigJSONSaveTensors(Model.ModelPath + 'config.json', EmbeddingConfig, TransformerConfig);
-
-		if Filename <> '' then
-			AddToLog(Format('* Model saved successfully: "%s"', [Filename]));
+		ExportTrainedModel;
 
 	finally
 		// Cleanup CUDA resources when model training is done or interrupted
@@ -842,11 +851,13 @@ begin
 		end
 		else
 		begin
-			AddToLog('*** Training interrupted - cache files left in working directory.');
+			AddToLog('*** Training interrupted - checkpoint kept in ' + TPascalGPTStorage.CacheDir +
+				'; run the same dataset again (or with -resume) to continue.');
 		end;
 
 		if Assigned(Model) then
 		begin
+			Embeddings := nil; // owned by the model (F17)
 			Model.Free;
 			Model := nil;
 		end;
@@ -855,28 +866,12 @@ begin
 
 end;
 
-{ Test CUDA math }
-procedure TestCUDACorrectness;
-var
-	A, B, C_CPU, C_GPU: TDoubleMatrix;
-	// CUDAMathConfig: TCUDAMathConfig;
-begin
-	A := TDoubleMatrix.CreateRand(512, 512);
-	B := TDoubleMatrix.CreateRand(512, 512);
-	C_CPU := TCUDAMath.MatMulCPU(A, B, False);
-	C_GPU := TCUDAMath.MatMulCUDA(A, B, False);
-
-	AddToLog(TCUDAMath.GetPerformanceStats);
-	TCUDAKernelManager.UnloadKernels;
-end;
-
 // Be aware the version of Chroma DB API used during the initial development
 // was v2, this can be changed in the lib unit constant
 //
 procedure StoreToChromaDB();
 var
 	Collection: String;
-	ChromaDocument: TChromaDocument;
 	ChromaDB: TChromaClient;
 	ChromaDBHost: String;
 	ChromaDBPort: Word;
@@ -985,13 +980,12 @@ begin
 
 end;
 
-procedure InitNewModel;
+// New run: corpus -> vocabulary -> embeddings (+ tokenizer/embedding exports). False = stop.
+function InitNewModel: Boolean;
 begin
-	IsHealthDataset := False;
-	AddToLog('1. Loading dataset and generating frequency words database: ' + ParamStr(1));
-	//
-	// Setup dataset and create Embeddings
-	if PrepareCorpusPipeline() then
+	AddToLog('1. Loading dataset and generating frequency words database: ' + DatasetFilename);
+	Result := PrepareCorpusPipeline();
+	if Result then
 	begin
 		// Early exit if objective was TokenizerOnly (no embeddings created)
 		if TrainingConfig.TrainingObjective = toTokenizerOnly then
@@ -1017,9 +1011,8 @@ begin
 
 		// TPascalGPTStorage.ShowFirstEmbeddings();		// Display the top 5 embeddings from the database persistence
 
-		AddToLog(' 4.2 Exporting HuggingFace Vocabulary and Merges');
-		// Parameter is a Folder name
-		TPascalGPTStorage.ExportHFVocabMerges(ModelPath);
+		AddToLog(' 4.2 Exporting HuggingFace tokenizer');
+		ExportHFFiles(ModelPath);
 
 		AddToLog(' 4.3 Exporting embeddings to numpy NPY ');
 		TPascalGPTStorage.ExportEmbeddingsToNPY(ModelPath + 'Embeddings.npy');
@@ -1032,7 +1025,7 @@ begin
 			AddToLog('Exported:');
 			AddToLog('  - embeddings.npy');
 			AddToLog('  - embeddings.cached (SQLite)');
-			AddToLog('  - vocab.json, merges.txt');
+			AddToLog('  - tokenizer.json, vocab.json, merges.txt (Hugging Face)');
 			AddToLog('Pipeline terminated successfully.');
 			AddToLog('================================');
 			exit;
@@ -1066,7 +1059,6 @@ var
 	NumParams: Int64;
 	StateMemoryBytes: Int64;
 	ActivationMemoryBytes: Int64;
-	BackwardMemoryBytes: Int64;
 	EffectiveSeqLen: Int64;
 	HeadDim: Int64;
 	AttnCacheBytes: Int64;
@@ -1083,16 +1075,15 @@ var
 begin
 	Result := True;
 
-	// Calculate parameter count:
-	// Embeddings: Vocab x Embed
-	// Per Layer: Attention (4 x Embed^2) + FFN (2 x Embed x Hidden) + LayerNorms (4 x Embed)
+	// Parameter count (S8: positions are sinusoidal, not parameters; biases included). VocabSize is the
+	// configured target: the BPE vocabulary can only be smaller, so this is an upper bound.
 	NumParams := Int64(VocabSize) * EmbedDim; // Token embeddings
-	NumParams := NumParams + (Int64(MaxSeqLength) * EmbedDim); // Position embeddings
-	NumParams := NumParams + (Int64(NumLayers) * (4 * Int64(EmbedDim) * EmbedDim + // Attention: Q, K, V, Out
-		 2 * Int64(EmbedDim) * HiddenDim + // FFN: up + down projections
+	NumParams := NumParams + (Int64(NumLayers) * (4 * (Int64(EmbedDim) * EmbedDim + EmbedDim) + // Q, K, V, Out + biases
+		 2 * Int64(EmbedDim) * HiddenDim + HiddenDim + EmbedDim + // FFN up + down + biases
 		 4 * EmbedDim // LayerNorms: gamma + beta x 2
 		 ));
-	NumParams := NumParams + (Int64(VocabSize) * EmbedDim); // Output projection (unembedding)
+	NumParams := NumParams + 2 * EmbedDim; // final LayerNorm
+	NumParams := NumParams + (Int64(VocabSize) * EmbedDim) + VocabSize; // Output projection + bias
 
 	// Model states: weights + gradients + Adam optimizer (m, v)
 	StateMemoryBytes := NumParams * BYTES_PER_PARAM;
@@ -1222,76 +1213,30 @@ begin
 end;
 
 (* ******************************************************
-	// Main Program
+	// Main Program: stages
 	****************************************************** *)
-procedure Main;
+
+procedure LogConfiguration;
 begin
-
-	// Initialize config objects with defaults (will be overwritten by LoadConfigurations)
-	EmbeddingConfig := TEmbeddingConfig.Default;
-	EmbeddingConfig.Logger := Logger; // Assign logger manually as Default returns nil
-
-	TransformerConfig := TTransformerConfig.Default;
-	TransformerConfig.Logger := Logger;
-
-	TrainingConfig := TTrainingConfig.Default;
-	TrainingConfig.Logger := Logger;
-
-	// Check for GPU acceleation (Nvidia CUDA)
-	CheckForCuda();
-
-	// Load configurations - look for 'config.json'
-	LoadConfigurations(ConfigFile, TrainConfigFile, EmbeddingConfig, TransformerConfig, TrainingConfig, VocabMinFrequency,
-		 FullLogLevel);
-
-	LNumHeads := TransformerConfig.NumHeads;
-	LEmbedDim := EmbeddingConfig.EmbedDim;
-	LMaxSeqLength := EmbeddingConfig.MaxSeqLength;
-	LNumLayers := TransformerConfig.NumLayers;
-	LDropoutRate := TrainingConfig.DropoutRate;
-	LInitScale := TransformerConfig.FFInitScale;
-
-	if TrainingConfig.UseLLMOptimizer then
-	begin
-		var
-		resp := '';
-		Writeln('');
-		Writeln('Attention: LLM Optimizer is enabled for model: "' + LLM_DAS_MODEL);
-		Write('* Trust its proposals for tuning hyperparameters (Y/N, default N)? ');
-		Readln(resp);
-		resp := Trim(LowerCase(resp));
-
-		if (resp = 'y') or (resp = 'yes') then
-			AddToLog('LLM Optimizer confirmed by user.')
-		else
-		begin
-			TrainingConfig.UseLLMOptimizer := False;
-			AddToLog('LLM Optimizer disabled. Running with preset configuration values.');
-		end;
-	end;
-
 	AddToLog('');
 	AddToLog('* Model Configuration Loaded: ' + TrainingConfig.Description);
 	AddToLog('  Log Level: ' + IfThen(FullLogLevel, 'full', 'normal'));
 	AddToLog('  Vocabulary Size: ' + IntToStr(EmbeddingConfig.VocabSize));
+	AddToLog('  Vocabulary MinFrequency: ' + IntToStr(VocabMinFrequency));
 	AddToLog('  Embedding Dim: ' + IntToStr(EmbeddingConfig.EmbedDim));
 	AddToLog('  Embedding MaxSeq: ' + IntToStr(EmbeddingConfig.MaxSeqLength));
 	AddToLog('  Transformer Layers: ' + IntToStr(TransformerConfig.NumLayers));
 	AddToLog('  Transformer Heads: ' + IntToStr(TransformerConfig.NumHeads));
-	AddToLog('  Transformer Dim: ' + IntToStr(TransformerConfig.EmbedDim));
-	AddToLog('  Transformer MaxSeq: ' + IntToStr(TransformerConfig.MaxSeqLength));
+	AddToLog('  Transformer Hidden Dim: ' + IntToStr(TransformerConfig.HiddenDim));
 	AddToLog('  Training Epochs: ' + IntToStr(TrainingConfig.Epochs));
 	if TransformerConfig.UseRoPE then
-		AddToLog('  Using RoPE: YES');
-	if TransformerConfig.UseAbsolutePositionalEncoding then
-		AddToLog('  Using Absolute Positional Encoding: YES');
-	if TransformerConfig.UsePreNorm then
-		AddToLog('  Using Pre-Normalization: YES')
+		AddToLog('  Positional encoding: RoPE')
+	else if EmbeddingConfig.UseAbsolutePositionalEncoding then
+		AddToLog('  Positional encoding: absolute (sinusoidal)')
 	else
-		AddToLog('  Using Post-Normalization: YES');
-
-	//
-	AddToLog(Format('  Initial Scale: %0.5f', [LInitScale]));
+		AddToLog('  Positional encoding: none');
+	AddToLog('  Normalization: ' + IfThen(TransformerConfig.UsePreNorm, 'pre-norm', 'post-norm'));
+	AddToLog(Format('  Initial Scale: %0.5f', [TransformerConfig.FFInitScale]));
 	AddToLog(Format('  Learning rate: %0.5f', [TrainingConfig.LearningRate]));
 	case TrainingConfig.TrainingObjective of
 		TTrainingObjective.toFullModel:
@@ -1301,140 +1246,122 @@ begin
 		TTrainingObjective.toEmbeddingsOnly:
 			AddToLog('  Training Objective: Embeddings Only');
 		TTrainingObjective.toPretrainOnly:
-			AddToLog('  Training Objective: Pretrain Only ');
+			AddToLog('  Training Objective: Pretrain Only (same as Full Model)');
 		TTrainingObjective.toFineTune:
-			AddToLog('  Training Objective: Fine Tune');
+			begin
+				AddToLog('  Training Objective: Fine Tune');
+				// S10: kept as is (decision 4), but say what it does
+				AddToLog('  * Note: this demo loads no base weights for FineTune, it trains from scratch.' +
+					' Use Demos\finetuner to fine-tune a trained model.');
+			end;
 		TTrainingObjective.toSentenceEmbeddings:
 			AddToLog('  Training Objective: Sentence Embeddings');
 	end;
-	AddToLog('');
-	if CudaAvailable then
-	begin
-		// Initialization setup for CUDA usage
-		var cfg: TCUDAMathConfig;
-
-		//
-		// You can force all tensors to CUDA, if you know it can fit memory
-		//
-		cfg := TCUDAMathConfig.Default;
-		cfg.ForceCUDA := true;
-		TCUDAMath.Config := cfg; //TCUDAMathConfig.Default;
-
-		TCUDAKernelManager.Init(PASCALGPT_MATH_PTX);
-		if not TCUDAKernelManager.LoadKernels then
-		begin
-			AddToLog('Error loading math kernel');
-			exit;
-		end;
-		// Initialize CUDA Math and Memory Pool
-		TCUDAMath.Initialize;
-		// TestCUDACorrectness;
-
-		AddToLog('Estimated VRAM Usage for the current configuration ');
-		//
-		// *** VRAM Check Before Training ***
-		var
-			EstimatedGB: Double;
-		var
-			VRAMCheckPassed: Boolean;
-		var
-			SeqLenEstimate: Integer;
-			// Effective sequence length is governed by Transformer max length and dataset mode.
-		SeqLenEstimate := TransformerConfig.MaxSeqLength;
-		case TrainingConfig.SequenceMode of
-			smChunk:
-				if (TrainingConfig.ChunkLen > 0) and (TrainingConfig.ChunkLen < SeqLenEstimate) then
-					SeqLenEstimate := TrainingConfig.ChunkLen;
-			smPacked, smTruncate:
-				begin
-					// Packed and Truncate use SafeMaxSeqLen = TransformerConfig.MaxSeqLength
-					// SeqLenEstimate := TransformerConfig.MaxSeqLength;
-				end;
-		end;
-
-		VRAMCheckPassed := EstimateVRAMUsage(EmbeddingConfig.VocabSize, EmbeddingConfig.EmbedDim,
-			 TransformerConfig.HiddenDim, TransformerConfig.NumLayers, TransformerConfig.NumHeads, SeqLenEstimate,
-			 TrainingConfig.BatchSize, TrainingConfig.UseTrueBatch, TransformerConfig.UseCausalMask,
-			 TrainingConfig.UseGPUTraining, EstimatedGB);
-
-		if not VRAMCheckPassed then
-		begin
-			Write('VRAM insufficient. Continue anyway? (Y/N) [N]: ');
-			var
-				resp: string := '';
-			Readln(resp);
-			if not SameText(resp, 'Y') then
-			begin
-				AddToLog('*** Training aborted by user - insufficient VRAM.');
-				exit;
-			end;
-			AddToLog('* User chose to proceed despite VRAM warning.');
-		end;
-
-	end;
-
-	// Even if set UseAbsolutePositionalEncoding: true in the JSON, setting UseRoPE: true will override it to false.
-	if TransformerConfig.UseRoPE then
-		AddToLog('  Using RoPE encoding')
-	else
-		AddToLog('  Using Absolute Positional encoding');
-
 	if ConfigFile <> '' then
 		AddToLog('  Config File: ' + ConfigFile);
 	if TrainConfigFile <> '' then
 		AddToLog('  Train Config File: ' + TrainConfigFile);
 	AddToLog('  Dataset: ' + DatasetFilename);
 	AddToLog('');
+end;
 
-	{ *** start the engines *** }
-	Stopwatch := TStopwatch.Create;
+// CUDA kernels and the VRAM estimate. False = stop (kernels missing, or the user declined).
+function SetupCUDA: Boolean;
+var
+	Cfg: TCUDAMathConfig;
+	EstimatedGB: Double;
+	SeqLenEstimate: Integer;
+	Resp: string;
+begin
+	Result := True;
+	if not CudaAvailable then
+		Exit;
 
+	// Every op large enough goes to the GPU; CPU-mode runs clear ForceCUDA again in the trainer (F13)
+	Cfg := TCUDAMathConfig.Default;
+	Cfg.ForceCUDA := True;
+	TCUDAMath.Config := Cfg;
+	TCUDAKernelManager.Init(PASCALGPT_MATH_PTX);
+	if not TCUDAKernelManager.LoadKernels then
+	begin
+		AddToLog('Error loading math kernel');
+		Exit(False);
+	end;
+	TCUDAMath.Initialize;
+
+	AddToLog('Estimated VRAM Usage for the current configuration ');
+	SeqLenEstimate := TransformerConfig.MaxSeqLength;
+	if (TrainingConfig.SequenceMode = smChunk) and (TrainingConfig.ChunkLen > 0) and
+		(TrainingConfig.ChunkLen < SeqLenEstimate) then
+		SeqLenEstimate := TrainingConfig.ChunkLen;
+	if EstimateVRAMUsage(EmbeddingConfig.VocabSize, EmbeddingConfig.EmbedDim, TransformerConfig.HiddenDim,
+		TransformerConfig.NumLayers, TransformerConfig.NumHeads, SeqLenEstimate, TrainingConfig.BatchSize,
+		TrainingConfig.UseTrueBatch, TransformerConfig.UseCausalMask, TrainingConfig.UseGPUTraining, EstimatedGB) then
+		Exit;
+
+	if NonInteractive then
+	begin
+		AddToLog('* VRAM estimate exceeds free memory; continuing anyway (non-interactive run).');
+		Exit;
+	end;
+	Write('VRAM insufficient. Continue anyway? (Y/N) [N]: ');
+	Resp := '';
+	Readln(Resp);
+	Result := SameText(Resp, 'Y');
+	if Result then
+		AddToLog('* User chose to proceed despite VRAM warning.')
+	else
+		AddToLog('*** Training aborted by user - insufficient VRAM.');
+end;
+
+procedure Main;
+begin
+	// Defaults, then config.json (+ -train overrides)
+	EmbeddingConfig := TEmbeddingConfig.Default;
+	EmbeddingConfig.Logger := Logger;
+	TransformerConfig := TTransformerConfig.Default;
+	TransformerConfig.Logger := Logger;
+	TrainingConfig := TTrainingConfig.Default;
+	TrainingConfig.Logger := Logger;
+
+	CheckForCuda();
+	LoadConfigurations(ConfigFile, TrainConfigFile, EmbeddingConfig, TransformerConfig, TrainingConfig, VocabMinFrequency,
+		FullLogLevel);
+	LogConfiguration;
+	if not SetupCUDA then
+		Exit;
+
+	Stopwatch := TStopwatch.StartNew; // also times resumed runs
 	Dataset := TPascalGPTDataset.Create;
 	Dataset.Logger := Logger;
 
-	// Check if embeddings data already exists
-	IsHealthDataset := False;
+	// S9: this model's caches live in model\<dataset>\cache\, never shared with other datasets
+	TPascalGPTStorage.SetCacheDir(CacheFolderFor(ModelFolderFor(DatasetFilename, MODEL_PATH)));
 	try
-		if CheckForEmbeddingsExists() then
-		begin
-			EmbeddingConfig.LoadDictionary := False; // not needed during training process
-			Vocabulary := TPascalGPTVocabulary.Create;
-		end
-		else
-		begin
-			// Start from scratch
-			InitNewModel;
-		end;
+		// Data: resume this dataset's interrupted run, or build vocabulary + embeddings from the corpus
+		if TryResumeRun() then
+			EmbeddingConfig.LoadDictionary := False // S1: the cached vocabulary is kept
+		else if not InitNewModel then
+			Exit;
 
-		// Skip model creation for objectives that don't require Transformer
-		// (TokenizerOnly and EmbeddingsOnly should have exited early, but guard anyway)
 		if TrainingConfig.TrainingObjective in [toTokenizerOnly, toEmbeddingsOnly] then
 		begin
 			AddToLog('Skipping model creation (objective does not require Transformer)');
-			exit;
+			Exit;
 		end;
 
-		TransformerConfig.EmbedDim := LEmbedDim;
-		// HiddenDim is kept as loaded from config.json (do not override with EmbedDim * 4)
-		TransformerConfig.NumHeads := LNumHeads;
-		TransformerConfig.MaxSeqLength := LMaxSeqLength;
-		TransformerConfig.FFActivation := TActivationType.actGELU;
+		// The transformer is built on the embedding layer: same width and context
+		TransformerConfig.EmbedDim := EmbeddingConfig.EmbedDim;
+		TransformerConfig.MaxSeqLength := EmbeddingConfig.MaxSeqLength;
 		TransformerConfig.Logger := Logger;
 		TransformerConfig.IsCUDAAvailable := CudaAvailable;
-		TransformerConfig.Create(TransformerConfig);
 
-		//
-		// *** Creating and Training Model ***
-		// Install Ctrl+C handler for graceful CUDA cleanup
+		// Model, training, export. Ctrl+C stops at the next step and still exports.
 		SetConsoleCtrlHandler(@ConsoleCtrlHandler, True);
 		GenerateModelAndTraining(EmbeddingConfig.LoadFromCache);
-		//
-
 	finally
-
 		AddToLog(Format('Total processing time: %.2f seconds', [Stopwatch.Elapsed.TotalSeconds]));
 		Stopwatch.Stop;
-
 {$IFDEF USELOG}
 		Logger.SaveToFile('pascalgpt-pipeline.log');
 		Logger.Free;
@@ -1449,7 +1376,8 @@ begin
 	end;
 end;
 
-function RunWindowCommand(const ACommandLine: string): string;
+// Starts a program and returns at once (the child keeps running on its own)
+procedure StartDetached(const ACommandLine: string);
 var
 	SI: TStartUpInfo;
 	PI: TProcessInformation;
@@ -1457,62 +1385,112 @@ begin
 	FillChar(SI, SizeOf(SI), 0);
 	SI.cb := SizeOf(SI);
 	SI.dwFlags := STARTF_USESHOWWINDOW;
-	SI.wShowWindow := SW_SHOWNORMAL; // Use SW_HIDE to run hidden
-
-	// Windows creates the process and returns control to Delphi immediately
+	SI.wShowWindow := SW_SHOWNORMAL;
 	if CreateProcess(nil, PChar(ACommandLine), nil, nil, False, 0, nil, nil, SI, PI) then
 	begin
-		// Closing handles immediately frees this application from any link to the child process
 		CloseHandle(PI.hProcess);
 		CloseHandle(PI.hThread);
 	end;
 end;
 
+// Optional: offer to start <exe folder>\logserver\logserver.exe for this model's folder
 procedure HasLogServer;
 var
-	logserver: string;
+	ExeDir, LogServer, ModelFolder, Resp: string;
 begin
+	ExeDir := ExtractFilePath(ParamStr(0));
+	LogServer := TPath.Combine(ExeDir, 'logserver' + TPath.DirectorySeparatorChar + 'logserver.exe');
+	if NonInteractive or not FileExists(LogServer) then
+		Exit;
 
-	var
-	path := ExtractFilePath(ParamStr(0));
-	logserver := TPath.Combine(path, 'logserver' + TPath.DirectorySeparatorChar + 'logserver.exe');
-
-	if not FileExists(logserver) then
-		exit;
-
-	var
-		resp: string := 'Y';
-	var
-		Model: string;
-
-	Model := ExtractFileName(ParamStr(1));
-	Model := StringReplace(Model, ExtractFileExt(Model), '', []);
-	var
-	logserver_param := MODEL_PATH + TPath.DirectorySeparatorChar + Model;
-	Writeln('Logserver is ready for: ' + logserver_param);
-
-	Write('Start Logserver for "' + ParamStr(1) + '" (Y/N)? ');
-	Readln(resp);
-	if SameText(resp, 'Y') then
+	ModelFolder := MODEL_PATH + TPath.DirectorySeparatorChar + ChangeFileExt(ExtractFileName(DatasetFilename), '');
+	Writeln('Logserver is ready for: ' + ModelFolder);
+	Write('Start Logserver for "' + DatasetFilename + '" (Y/N)? ');
+	Resp := '';
+	Readln(Resp);
+	if SameText(Resp, 'Y') then
 	begin
-		var
-		run := logserver + ' ' + path + logserver_param;
-
-		//
-		ForceDirectories(path + logserver_param);
-
-		var
-		AppOutput := RunWindowCommand(run);
-		var
-		Result := TEncoding.ANSI.GetString(TEncoding.GetEncoding(850).GetBytes(string(AppOutput)));
-		Writeln(Result);
-		run := path + 'logserver' + TPath.DirectorySeparatorChar + 'index.html';
-		ShellExecute(0, 'open', PChar(run), nil, nil, SW_SHOWNORMAL);
+		ForceDirectories(ExeDir + ModelFolder);
+		StartDetached(LogServer + ' ' + ExeDir + ModelFolder);
+		ShellExecute(0, 'open', PChar(ExeDir + 'logserver' + TPath.DirectorySeparatorChar + 'index.html'), nil, nil,
+			SW_SHOWNORMAL);
 	end;
 end;
 
+procedure ListGPUs;
 begin
+	TCUDAContext.Initialize;
+	if not TCUDAContext.IsCUDAAvailable then
+	begin
+		Writeln('CUDA is not available.');
+		Exit;
+	end;
+	Writeln('Available CUDA Devices: ', TCUDAContext.GetDeviceCount);
+	for var j := 0 to TCUDAContext.GetDeviceCount - 1 do
+	begin
+		var
+		Info := TCUDAContext.GetDeviceInfo(j);
+		Writeln(Format(' [%d] %s (Compute %d.%d, %.1f GB VRAM)', [j, Info.DeviceName, Info.ComputeCapabilityMajor,
+			Info.ComputeCapabilityMinor, Info.TotalMemory / 1073741824.0]));
+	end;
+end;
 
+// False = nothing to run (help, -listgpu, or no dataset); ExitCode is set
+function ParseCommandLine: Boolean;
+var
+	i: Integer;
+	Arg: string;
+begin
+	Result := False;
+	ConfigFile := 'config.json';
+	TrainConfigFile := '';
+	DatasetFilename := '';
+	i := 1;
+	while i <= ParamCount do
+	begin
+		Arg := ParamStr(i);
+		if (Arg = '-c') and (i < ParamCount) then
+		begin
+			ConfigFile := ParamStr(i + 1);
+			Inc(i);
+		end
+		else if (Arg = '-train') and (i < ParamCount) then
+		begin
+			TrainConfigFile := ParamStr(i + 1);
+			Inc(i);
+		end
+		else if SameText(Arg, '-y') or SameText(Arg, '--yes') then
+			NonInteractive := True
+		else if SameText(Arg, '-resume') or SameText(Arg, '--resume') then
+			ResumeFromCache := True
+		else if SameText(Arg, '-h') or SameText(Arg, '--help') then
+		begin
+			DisplayHelp;
+			Exit;
+		end
+		else if SameText(Arg, '-listgpu') or SameText(Arg, '--listgpu') then
+		begin
+			ListGPUs;
+			Exit;
+		end
+		else if DatasetFilename = '' then
+			DatasetFilename := Arg; // the first non-flag argument is the dataset
+		Inc(i);
+	end;
+
+	// ExtractFileName/ExtractFilePath only split on '\': normalise "datasets/x.txt" style paths
+	if DatasetFilename <> '' then
+		DatasetFilename := ExpandFileName(StringReplace(DatasetFilename, '/', '\', [rfReplaceAll]));
+	if not FileExists(DatasetFilename) then
+	begin
+		Writeln('Dataset file "' + DatasetFilename + '" not found.');
+		ExitCode := 1;
+		Exit;
+	end;
+	Result := True;
+end;
+
+begin
 {$IFDEF DEBUG}
 	ReportMemoryLeaksOnShutdown := True;
 {$ENDIF}
@@ -1525,65 +1503,12 @@ begin
 	Writeln('Dolphin 🐬 PascalGPT Trainer Demo 1.0 - 23-02-26');
 	Writeln('');
 
-	// Parse CLI arguments
-	ConfigFile := 'config.json';
-	TrainConfigFile := '';
-	DatasetFilename := '';
-	var
-	i := 1;
-	while i <= ParamCount do
-	begin
-		if (ParamStr(i) = '-c') and (i < ParamCount) then
-		begin
-			ConfigFile := ParamStr(i + 1);
-			Inc(i, 2);
-		end
-		else if (ParamStr(i) = '-train') and (i < ParamCount) then
-		begin
-			TrainConfigFile := ParamStr(i + 1);
-			Inc(i, 2);
-		end
-		else if (SameText(ParamStr(i), '-listgpu')) or (SameText(ParamStr(i), '--listgpu')) then
-		begin
-			TCUDAContext.Initialize;
-			if TCUDAContext.IsCUDAAvailable then
-			begin
-				Writeln('Available CUDA Devices: ', TCUDAContext.GetDeviceCount);
-				for var j := 0 to TCUDAContext.GetDeviceCount - 1 do
-				begin
-					var info := TCUDAContext.GetDeviceInfo(j);
-					Writeln(Format(' [%d] %s (Compute %d.%d, %.1f GB VRAM)', [j, info.DeviceName, info.ComputeCapabilityMajor, info.ComputeCapabilityMinor, info.TotalMemory / 1073741824.0]));
-				end;
-			end
-			else
-				Writeln('CUDA is not available.');
-			ExitCode := 0;
-			Halt(0);
-		end
-		else
-		begin
-			// Assume it's the dataset filename if it's not a flag
-			if DatasetFilename = '' then
-				DatasetFilename := ParamStr(i);
-			Inc(i);
-		end;
-	end;
-
-	if not FileExists(DatasetFilename) then
-	begin
-		Writeln('Dataset file "' + DatasetFilename + '" not found.');
-		ExitCode := 1;
-		exit;
-	end;
-
+	if not ParseCommandLine then
+		Exit;
 	Writeln('- Using configuration file: ' + ConfigFile);
 
-	// 1. Eliminates the " ramp - up " cost.Keeps all CPUs with A thread ready.
+	// One worker per logical CPU (minus one), all kept ready: no thread ramp-up, no oversubscription
 	TThreadPool.Default.SetMinWorkerThreads(System.CPUCount - 1);
-
-	// 2. Prevents Delphi from trying to
-	// do more things at the same time than the hardware supports.
-	// For pure mathematical calculation, 1 thread per logical CPU is the physical gain limit.
 	TThreadPool.Default.SetMaxWorkerThreads(System.CPUCount - 1);
 	Writeln('====== HARDWARE DETAILS ======');
 	Writeln('CPU ThreadPool Diag');
@@ -1592,20 +1517,10 @@ begin
 	Writeln('Max Worker Threads: ' + TThreadPool.Default.MaxWorkerThreads.ToString);
 
 	FormatSettings.DecimalSeparator := '.';
-
 	AddToLog('');
-
 	HasLogServer();
 
-	try
-		Main();
-
-		if not InterruptReceived then
-			Readln;
-
-	finally
-		if Assigned(DM) then
-			DM.Free;
-	end;
-
+	Main();
+	if not (InterruptReceived or NonInteractive) then
+		Readln;
 end.

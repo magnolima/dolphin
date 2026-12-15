@@ -869,7 +869,7 @@ begin
 	Result.EpochSettings[0].LearningRate := 1E-3;
 	Result.EpochSettings[0].WeightDecay := 0.0;
 	Result.GradientClipNorm := 1.0; // 0 = disabled
-	Result.SaveEveryNSteps := 1; // disabled by default
+	Result.SaveEveryNSteps := 0; // S9: 0 = auto checkpoint interval, >0 = every N steps, <0 = off
 	Result.SaveModelEveryEpoch := False; // disabled by default
 	Result.LogEveryNSteps := 10;
 	Result.ValidationSplit := 0.1;

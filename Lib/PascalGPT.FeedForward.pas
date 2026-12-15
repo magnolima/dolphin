@@ -74,7 +74,6 @@ type
 		FGradBias1: TDoubleMatrix; // Gradients for bias1 (backprop)
 		FGradBias2: TDoubleMatrix; // Gradients for bias2 (backprop)
 		FUpdateCount: Integer; // Training step counter
-		FUseCUDA: Boolean;
 		FLogger: TStringList;
 		FFullLogLevel: Boolean;
 		// Cached FP64 weights (avoids repeated FP16->FP64 conversion)
@@ -97,13 +96,16 @@ type
 		procedure InitializeWeights;
 		procedure AddToLog(const AText: string; Display: Boolean = true);
 		function ApplyActivation(const X: TDoubleMatrix): TDoubleMatrix;
-		function ApplyActivationDerivative(const Activated: TDoubleMatrix): TDoubleMatrix;
+		function ApplyActivationDerivative(const PreActivation: TDoubleMatrix): TDoubleMatrix;
 		procedure ValidateInputDimensions(const Input: TDoubleMatrix);
 		function GetParameterCount: Integer;
 		procedure EnsureDoubleWeights;
 		procedure ClearGPUForwardCache;
 	public
 		procedure InvalidateDoubleWeights;
+		// F1: copy the trained FP64 master weights into the FP16 storage (export/checkpoint).
+		// Does NOT invalidate the FP64 cache, so training precision is kept.
+		procedure SyncFP16FromMaster;
 		constructor Create(const AConfig: TFeedForwardConfig);
 		destructor Destroy; override;
 		// Access cached FP64 weights (stable identity for GPU cache/optimizer)
@@ -319,7 +321,8 @@ begin
 	Self.FLogger := AConfig.Logger;
 
 	FUpdateCount := 0;
-  FUseCUDA := AConfig.IsCudaAvailable;
+  // F20: FUseCUDA (= CUDA available) used to send every bias add through a float32 GPU round trip,
+  // even in CPU training: slower than the CPU add and it broke FP64 precision. Bias adds stay on the CPU.
 
 	// Initialize matrices
 	FBias1 := TDoubleMatrix.Create(FConfig.HiddenDim, 1); // width=HiddenDim, height=1
@@ -468,6 +471,14 @@ begin
 	// If not dirty and already allocated, nothing to do (fast path)
 end;
 
+procedure TPascalGPTFeedForward.SyncFP16FromMaster;
+begin
+	if (not Assigned(FW1_64)) or FWeights64Dirty then
+		Exit;
+	FWeights1.FromDoubleMatrix(FW1_64);
+	FWeights2.FromDoubleMatrix(FW2_64);
+end;
+
 procedure TPascalGPTFeedForward.InvalidateDoubleWeights;
 begin
 	FWeights64Dirty := True;
@@ -535,7 +546,7 @@ begin
   Hidden := TCUDAMath.MatMul(Input, W1_Double, False);
   try
     if FConfig.UseBias then
-      AddBroadcastInplace(Hidden, FBias1, baRow, FUseCUDA);
+      AddBroadcastInplace(Hidden, FBias1, baRow);
     HiddenActivations := ApplyActivation(Hidden); // allocates; caller must free
   finally
     Hidden.Free;
@@ -545,7 +556,7 @@ begin
   // Note: W1_Double and W2_Double are aliases to cached FW1_64/FW2_64, do NOT free
   Result := TCUDAMath.MatMul(HiddenActivations, W2_Double, False);
   if FConfig.UseBias then
-    AddBroadcastInplace(Result, FBias2, baRow, FUseCUDA);
+    AddBroadcastInplace(Result, FBias2, baRow);
 end;
 
 function TPascalGPTFeedForward.ForwardGPU_WithCache(const d_Input: TDeviceMatrix;
@@ -567,7 +578,12 @@ begin
   EnsureDoubleWeights;
   W1_Double := FW1_64;
   W2_Double := FW2_64;
+  d_W1 := TDeviceMatrix.Empty;
+  d_W2 := TDeviceMatrix.Empty;
+  d_B1 := TDeviceMatrix.Empty;
+  d_B2 := TDeviceMatrix.Empty;
 
+  try
   if not TCUDAMath.MatrixToDeviceMatrix(W1_Double, d_W1) then Exit;
   if not TCUDAMath.MatrixToDeviceMatrix(W2_Double, d_W2) then Exit;
   if not TCUDAMath.MatrixToDeviceMatrix(FBias1, d_B1) then Exit;
@@ -635,6 +651,13 @@ begin
   TCUDAMath.FreeDeviceMatrix(d_HiddenCopy);
 
   Result := True;
+  finally
+    // uploaded copies go back to the pool; registered (resident) weights are left alone
+    TCUDAMath.FreeDeviceMatrix(d_W1);
+    TCUDAMath.FreeDeviceMatrix(d_W2);
+    TCUDAMath.FreeDeviceMatrix(d_B1);
+    TCUDAMath.FreeDeviceMatrix(d_B2);
+  end;
 end;
 
 function TPascalGPTFeedForward.ForwardGPU_WithCacheGPU(const d_Input: TDeviceMatrix; out d_Output: TDeviceMatrix): Boolean;
@@ -759,135 +782,35 @@ begin
 end;
 
 function TPascalGPTFeedForward.ForwardGPUOptimized(const Input: TDoubleMatrix): TDoubleMatrix;
+// F16: this used to keep its own GPU copies of W1/W2 across calls (refreshed only when
+// FGPUWeightsDirty), never added Bias1, and in GPU-resident mode held the resident weight
+// buffers after FreeGPUWeights returned them to the pool (use-after-free: activations later
+// overwrote the "weights"). It now runs the same per-call device path as training.
 var
-	d_Input, d_Hidden, d_HiddenActivated, d_OutputDev: TDeviceMatrix;
-	d_OutputTensor: TGPUTensor;
+	d_Input, d_Output: TDeviceMatrix;
 begin
-	Result := nil;
-
-	if not TCUDAContext.IsCudaAvailable then
-	begin
-		Result := RunForwardPass(Input);
-		Exit;
-	end;
+	// The device path implements GELU only; other activations use the CPU path.
+	if (not TCUDAContext.IsCudaAvailable) or (FConfig.ActivationType <> actGELU) then
+		Exit(RunForwardPass(Input));
 
 	ValidateInputDimensions(Input);
 
-	// Ensure FP64 weights exist (for GPU upload if needed)
-	EnsureDoubleWeights;
-
-	// Upload and cache weights on GPU if dirty
-	if FGPUWeightsDirty then
-	begin
-		// Free old cached weights and biases
-		if Fd_W1.IsValid then
-			TCUDAMath.FreeDeviceMatrix(Fd_W1);
-		if Fd_W2.IsValid then
-			TCUDAMath.FreeDeviceMatrix(Fd_W2);
-		if Fd_Bias1.IsValid then
-			TCUDAMath.FreeDeviceMatrix(Fd_Bias1);
-		if Fd_Bias2.IsValid then
-			TCUDAMath.FreeDeviceMatrix(Fd_Bias2);
-
-		// Upload new weights and biases to GPU
-		if not TCUDAMath.MatrixToDeviceMatrix(FW1_64, Fd_W1) then
-		begin
-			AddToLog('[ForwardGPUOptimized] Failed to upload W1 to GPU, falling back to CPU');
-			Result := RunForwardPass(Input);
-			Exit;
-		end;
-		if not TCUDAMath.MatrixToDeviceMatrix(FW2_64, Fd_W2) then
-		begin
-			AddToLog('[ForwardGPUOptimized] Failed to upload W2 to GPU, falling back to CPU');
-			TCUDAMath.FreeDeviceMatrix(Fd_W1);
-			Fd_W1 := TDeviceMatrix.Empty;
-			Result := RunForwardPass(Input);
-			Exit;
-		end;
-		if not TCUDAMath.MatrixToDeviceMatrix(FBias1, Fd_Bias1) then
-		begin
-			AddToLog('[ForwardGPUOptimized] Failed to upload Bias1 to GPU, falling back to CPU');
-			TCUDAMath.FreeDeviceMatrix(Fd_W1);
-			TCUDAMath.FreeDeviceMatrix(Fd_W2);
-			Fd_W1 := TDeviceMatrix.Empty;
-			Fd_W2 := TDeviceMatrix.Empty;
-			Result := RunForwardPass(Input);
-			Exit;
-		end;
-		if not TCUDAMath.MatrixToDeviceMatrix(FBias2, Fd_Bias2) then
-		begin
-			AddToLog('[ForwardGPUOptimized] Failed to upload Bias2 to GPU, falling back to CPU');
-			TCUDAMath.FreeDeviceMatrix(Fd_W1);
-			TCUDAMath.FreeDeviceMatrix(Fd_W2);
-			TCUDAMath.FreeDeviceMatrix(Fd_Bias1);
-			Fd_W1 := TDeviceMatrix.Empty;
-			Fd_W2 := TDeviceMatrix.Empty;
-			Fd_Bias1 := TDeviceMatrix.Empty;
-			Result := RunForwardPass(Input);
-			Exit;
-		end;
-		FGPUWeightsDirty := False;
-	end;
-
-	// Upload Input to GPU
 	if not TCUDAMath.MatrixToDeviceMatrix(Input, d_Input) then
-	begin
-		AddToLog('[ForwardGPUOptimized] Failed to upload Input, falling back to CPU');
-		Result := RunForwardPass(Input);
-		Exit;
-	end;
-
-	// Layer 1: Hidden = Input * W1 (uses cached Fd_W1)
-	if not TCUDAMath.MatMulDeviceToDevice(d_Input, Fd_W1, False, False, d_Hidden) then
-	begin
-		AddToLog('[ForwardGPUOptimized] Layer 1 MatMul failed, falling back to CPU');
-		TCUDAMath.FreeDeviceMatrix(d_Input);
-		Result := RunForwardPass(Input);
-		Exit;
-	end;
-	TCUDAMath.FreeDeviceMatrix(d_Input);
-
-	// Clone for GELU (inplace operation)
-	var TensorHidden: TGPUTensor;
-	TensorHidden.d_Ptr := d_Hidden.d_Ptr;
-	TensorHidden.Width := d_Hidden.Width;
-	TensorHidden.Height := d_Hidden.Height;
-	TensorHidden.ElementSize := d_Hidden.ElementSize;
-
-	// Apply GELU activation on GPU (inplace)
-	if FConfig.ActivationType = actGELU then
-	begin
-		if not TCUDAMath.GELUInplace(TensorHidden) then
+		Exit(RunForwardPass(Input));
+	try
+		if not ForwardGPU(d_Input, d_Output) then
 		begin
-			AddToLog('[ForwardGPUOptimized] GELU failed, falling back to CPU');
-			TCUDAMath.FreeDeviceMatrix(d_Hidden);
-			Result := RunForwardPass(Input);
-			Exit;
+			AddToLog('[ForwardGPUOptimized] device forward failed, falling back to CPU');
+			Exit(RunForwardPass(Input));
 		end;
+		try
+			Result := TCUDAMath.GPUTensorToMatrix(TGPUTensor(d_Output));
+		finally
+			TCUDAMath.FreeDeviceMatrix(d_Output);
+		end;
+	finally
+		TCUDAMath.FreeDeviceMatrix(d_Input);
 	end;
-
-	// Layer 2: Output = Hidden * W2 (uses cached Fd_W2)
-	d_HiddenActivated := d_Hidden; // Same pointer, just renamed for clarity
-	if not TCUDAMath.MatMulDeviceToDevice(d_HiddenActivated, Fd_W2, False, False, d_OutputDev) then
-	begin
-		AddToLog('[ForwardGPUOptimized] Layer 2 MatMul failed, falling back to CPU');
-		TCUDAMath.FreeDeviceMatrix(d_HiddenActivated);
-		Result := RunForwardPass(Input);
-		Exit;
-	end;
-	TCUDAMath.FreeDeviceMatrix(d_HiddenActivated);
-
-	// Download result to CPU
-	d_OutputTensor.d_Ptr := d_OutputDev.d_Ptr;
-	d_OutputTensor.Width := d_OutputDev.Width;
-	d_OutputTensor.Height := d_OutputDev.Height;
-	d_OutputTensor.ElementSize := d_OutputDev.ElementSize;
-	Result := TCUDAMath.GPUTensorToMatrix(d_OutputTensor);
-	TCUDAMath.FreeDeviceMatrix(d_OutputDev);
-
-	// Apply bias and scaling on CPU
-    // Removed incorrect scaling 1.0 / Sqrt(FConfig.HiddenDim)
-	AddBroadcastInplace(Result, FBias2, baRow, FUseCUDA);
 end;
 
 
@@ -915,12 +838,14 @@ begin
 	end;
 end;
 
-function TPascalGPTFeedForward.ApplyActivationDerivative(const Activated: TDoubleMatrix): TDoubleMatrix;
+// F18: the derivative functions take the PRE-activation x (GELU'(x)); they used to be given the
+// activated values GELU(x), which only happens to work for ReLU.
+function TPascalGPTFeedForward.ApplyActivationDerivative(const PreActivation: TDoubleMatrix): TDoubleMatrix;
 var
 	i, j: Integer;
 	DerivativeFunc: TFunc<Double, Double>;
 begin
-	Result := TDoubleMatrix.Create(Activated.Width, Activated.Height);
+	Result := TDoubleMatrix.Create(PreActivation.Width, PreActivation.Height);
 
 	case FConfig.ActivationType of
 		actReLU:
@@ -940,9 +865,9 @@ begin
 		DerivativeFunc := {$IFDEF FPC}@{$ENDIF}ReLUDerivative;
 	end;
 
-	for i := 0 to Activated.Width - 1 do
-		for j := 0 to Activated.Height - 1 do
-			Result[i, j] := DerivativeFunc(Activated[i, j]);
+	for i := 0 to PreActivation.Width - 1 do
+		for j := 0 to PreActivation.Height - 1 do
+			Result[i, j] := DerivativeFunc(PreActivation[i, j]);
 end;
 
 { ===============================================================================
@@ -984,7 +909,7 @@ end;
 
 procedure TPascalGPTFeedForward.BackwardWithDetails(const Input, HiddenActivations, GradOutput: TDoubleMatrix; out GradInput: TDoubleMatrix);
 var
-	GradHidden, HiddenDerivative, GradPreActivation: TDoubleMatrix;
+	GradHidden, HiddenDerivative, GradPreActivation, PreActivation: TDoubleMatrix;
 	GradW1, GradW2: TDoubleMatrix;
 	TempBiasGrad: TDoubleMatrix;
   W1_Double, W2_Double: TDoubleMatrix;
@@ -1001,21 +926,10 @@ begin
   try
     // ===== Layer 2: output = hidden * W2 + B2 =====
     // dL/dW2 = hidden^T * grad_output
-    //
-    // CRITICAL: Apply persistent GPT-2 residual scaling to W2 gradient.
-    // W2 projects to the residual stream, which accumulates gradients across
-    // all NumLayers transformer blocks. Without this scaling, the gradient
-    // norm for W2 dominates (~63% of total gradient observed).
-    //
-    // Scale factor = 1 / sqrt(2 * NumLayers) per GPT-2 paper (Appendix B)
-    // This matches the initialization scaling and must be applied persistently.
+    // F19: this used to be scaled by 1/sqrt(2*NumLayers) "per GPT-2". GPT-2 scales the residual
+    // projections' *initialisation* (done in InitializeWeights), not their gradient; the scale made
+    // dW2 wrong and changed what global-norm clipping sees.
     GradW2 := TCUDAMath.MatMul(HiddenActivations, GradOutput, True);
-
-    if FConfig.NumLayers > 1 then
-    begin
-      var ResidualGradScale := 1.0 / Sqrt(2.0 * FConfig.NumLayers);
-      GradW2.ScaleInPlace(ResidualGradScale);
-    end;
 
     // dL/dB2 = sum(grad_output, axis=sequence)
     // We want shape [EmbedDim x 1] to match FGradBias2 and FBias2.
@@ -1032,7 +946,15 @@ begin
     // Removed incorrect forward pass scaling
     // GradHidden.ScaleInPlace(1.0 / Sqrt(FConfig.HiddenDim));
 
-		HiddenDerivative := ApplyActivationDerivative(HiddenActivations);
+		// F18: activation derivative at the pre-activation Input*W1 + b1 (recomputed: one MatMul)
+		PreActivation := TCUDAMath.MatMul(Input, W1_Double, False);
+		try
+			if FConfig.UseBias then
+				AddBroadcastInplace(PreActivation, FBias1, baRow);
+			HiddenDerivative := ApplyActivationDerivative(PreActivation);
+		finally
+			PreActivation.Free;
+		end;
 
 		GradPreActivation := GradHidden.ElementWiseMult(HiddenDerivative);
     HiddenDerivative.Free;
@@ -1220,12 +1142,7 @@ begin
     end;
     GradW2_CPU := TCUDAMath.GPUTensorToMatrix(TGPUTensor(d_GradW2));
 
-    // Apply GPT-2 residual gradient scaling
-    if FConfig.NumLayers > 1 then
-    begin
-      var ResidualGradScale := 1.0 / Sqrt(2.0 * FConfig.NumLayers);
-      GradW2_CPU.ScaleInPlace(ResidualGradScale);
-    end;
+    // F19: no 1/sqrt(2*NumLayers) scaling of dW2 here either (the CPU path had the same one)
 
     FGradients2.AddInplace(GradW2_CPU);
     GradW2_CPU.Free;

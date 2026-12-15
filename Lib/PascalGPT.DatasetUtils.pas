@@ -246,7 +246,7 @@ end;
 class function TPascalGPTDatasetUtils.OpenWordBuffer: Boolean;
 begin
 	Result := False;
-	if not FileExists(WORDSFREQUENCY_DB) then
+	if not FileExists(TPascalGPTStorage.DBFile(WORDSFREQUENCY_DB)) then
 		Exit;
 
 	FDBufferConn := TFDConnection.Create(nil);
@@ -254,7 +254,7 @@ begin
 	try
 		TPascalGPTStorage.TryCreateWordFrequencyCache;
 		FDBufferConn.DriverName := 'SQLite';
-		FDBufferConn.Params.Values['Database'] := WORDSFREQUENCY_DB;
+		FDBufferConn.Params.Values['Database'] := TPascalGPTStorage.DBFile(WORDSFREQUENCY_DB);
 		FDBufferConn.LoginPrompt := False;
 		FDBufferConn.Connected := true;
 		FDBufferQuery.Connection := FDBufferConn;
@@ -306,7 +306,7 @@ begin
 	try
 		// Step 2: Open a single, persistent connection for the whole process.
 		FDConn.DriverName := 'SQLite';
-		FDConn.Params.Values['Database'] := WORDSFREQUENCY_DB;
+		FDConn.Params.Values['Database'] := TPascalGPTStorage.DBFile(WORDSFREQUENCY_DB);
 		FDConn.LoginPrompt := False;
 		FDConn.Connected := true;
 

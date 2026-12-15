@@ -5,22 +5,21 @@ This directory contains essential Python utilities to **validate, load, and fine
 All scripts assume your PascalGPT model is saved with:
 - `config.json` (Hugging Face–compatible)
 - `model.safetensors` (weights)
-- Optional: `tokenizer.json`
+- `tokenizer.json` and the HF model code (written by the trainer)
 
 ---
 
 ## Included Tools
 
-### 1. [`modeling_pascalgpt.py`](modeling_pascalgpt.py)
-**Purpose**: Defines the `PascalGPTForCausalLM` model class for Hugging Face.
+### 1. Model code: [`../hf/`](../hf/)
+**Purpose**: `configuration_pascalgpt.py` and `modeling_pascalgpt.py` define `PascalGPTForCausalLM` for Hugging Face.
 
-**Why it matters**:  
-Without this file, Hugging Face cannot load your custom architecture. It’s required for:
-- Using `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)`
-- Enabling LoRA (`PEFT`), quantization (`bitsandbytes`), and other HF integrations.
+The trainer copies both files into every exported model folder and writes `auto_map` in `config.json`, so a model loads with
+`AutoModelForCausalLM.from_pretrained(model_dir, trust_remote_code=True)` and the tokenizer with
+`AutoTokenizer.from_pretrained(model_dir)`. Nothing has to be copied by hand. `Demos/trainer/parity/hf_check.py`
+verifies an export (logits, KV cache, `generate()`, tokenizer).
 
-**Usage**:  
-Place this file in your **model directory** alongside `config.json` and `model.safetensors`.
+**Interactive test**: `python infer_pascalgpt.py <model_dir>`
 
 ---
 
@@ -90,15 +89,17 @@ All scripts use standard Hugging Face libraries—no custom dependencies.
 For full compatibility, your PascalGPT model folder should look like:
 ```code
 my_pascalgpt_model/
-├── config.json                 # Model architecture + metadata
-├── model.safetensors           # Trained weights
-├── modeling_pascalgpt.py       # Custom model class (required for HF)
-└── tokenizer.json              # (Optional) Custom tokenizer
+├── config.json                 # Model architecture + metadata (auto_map)
+├── model.safetensors           # Trained weights (float32)
+├── configuration_pascalgpt.py  # Config class (copied by the trainer)
+├── modeling_pascalgpt.py       # Model class (copied by the trainer)
+├── tokenizer.json              # Tokenizer (+ tokenizer_config.json, special_tokens_map.json, vocab.json, merges.txt)
+└── ...                         # Dolphin's own files: caches, Embeddings.npy, parity/tokenizer probes
 ```
 
 ### 6. Getting Started
 
-- Train your model in PascalGPT and export to config.json + model.safetensors
-- Copy modeling_pascalgpt.py into the model directory
+- Train your model with the Dolphin trainer: the model folder is ready for Hugging Face as written
+- Check it with `Demos/trainer/parity/hf_check.py <model_dir>`
 - Validate with validate_safetensors.py
 - Fine-tune with pascalora.py or inspect embeddings with load_test_for_hf_embeddings.py

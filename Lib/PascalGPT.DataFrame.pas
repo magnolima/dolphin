@@ -2724,7 +2724,7 @@ begin
   if Length(Names) = 0 then
     Exit;
 
-  // UTF-8 without BOM (same convention used in ExportHFVocabMerges)
+  // UTF-8 without BOM
   var UTF8NoBOM := TUTF8Encoding.Create(False);
   Writer := TStreamWriter.Create(FileName, False, UTF8NoBOM);
   try

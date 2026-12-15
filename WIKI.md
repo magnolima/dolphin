@@ -159,7 +159,7 @@ The Dolphin repository root is the `/lib` directory, which contains all framewor
 - Clone MrMath and add its src path to your Delphi Library Path (Win64).
 - If you plan to use LLM Optimizer, clone MakerAi and add its src path to your Delphi Library Path (Win64).
 - Make sure the PascalGPT root folder (which is the `/lib` directory) is in your project search path.
-- Define `LLMTUNNING` only when using LLM Optimizer. If you do not want the optimizer, leave `LLMTUNNING` undefined and keep `UseLLMOptimizer` disabled.
+- Define `LLMTUNNING` only when using LLM Optimizer (a library hook, `OnLLMOptimize`; the trainer demo no longer wires it up). If you do not want the optimizer, leave `LLMTUNNING` undefined and keep `UseLLMOptimizer` disabled.
 
 3. **CUDA Setup (Optional)**
  - Ensure you have the latest NVIDIA drivers installed.

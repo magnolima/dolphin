@@ -409,6 +409,8 @@ var
 	Params: array [0 .. 3] of Pointer;
 	// Temp double buffers
 	tDouble, bDouble: TArray<Double>;
+	Kernel: TCUfunction;
+	N: Integer;
 begin
 	// ---- Validate shapes (same rules as your CPU version) ----
 	W := Target.Width;
@@ -471,24 +473,37 @@ begin
 			// ElemAddInplaceKernel(float* target, const float* other, int rows, int cols)
 			//
 			// If differ, adjust the Params[] order/types accordingly.
-			BlockDim := ELEMENTWISE_BLOCK_DIM; // e.g. 128
-			GridDimX := H; // one block per row (for row-wise); OK also for others
-
+			// F12: launch geometry must match the PTX kernels.
+			// AddBiasRowKernel / AddBiasColKernel are 2D: row = blockIdx.y*blockDim.y+threadIdx.y,
+			// col = blockIdx.x*blockDim.x+threadIdx.x, params (target, bias, rows, cols).
+			// The old 1D launch (grid = H, block = 128) left blockIdx.y = 0, so only row 0 got
+			// its bias: every token after the first ran the FFN without b1/b2.
+			// ElemAddInplaceKernel is 1D over n elements, params (target, other, n); it used to
+			// receive (H, W) and so added only the first H elements.
 			Params[0] := @dTarget;
 			Params[1] := @dBias;
-			Params[2] := @H;
-			Params[3] := @W;
 
 			case Axis of
-				baRow:
-					// Each block handles one row; threads iterate columns with stride blockDim.x
-					TCUDAContext.LaunchKernel1D(TCUDAKernelManager.AddBiasRow_Kernel, GridDimX, BlockDim, Params);
-				baColumn:
-					// Same pattern, but kernel reads a single bias value per row
-					TCUDAContext.LaunchKernel1D(TCUDAKernelManager.AddBiasCol_Kernel, GridDimX, BlockDim, Params);
+				baRow, baColumn:
+					begin
+						Params[2] := @H;
+						Params[3] := @W;
+						if Axis = baRow then
+							Kernel := TCUDAKernelManager.AddBiasRow_Kernel
+						else
+							Kernel := TCUDAKernelManager.AddBiasCol_Kernel;
+						TCUDAContext.LaunchKernel2D(Kernel, (Cardinal(W) + 15) div 16, (Cardinal(H) + 15) div 16,
+							16, 16, Params);
+					end;
 				baNone:
-					// Element-wise in-place add without broadcast
-					TCUDAContext.LaunchKernel1D(TCUDAKernelManager.ElemAddInplace_Kernel, GridDimX, BlockDim, Params);
+					begin
+						N := W * H;
+						Params[2] := @N;
+						BlockDim := ELEMENTWISE_BLOCK_DIM;
+						GridDimX := (Cardinal(N) + BlockDim - 1) div BlockDim;
+						TCUDAContext.LaunchKernel1D(TCUDAKernelManager.ElemAddInplace_Kernel, GridDimX, BlockDim,
+							Slice(Params, 3));
+					end;
 			end;
 
 			// ---- Download result & convert back to double ----

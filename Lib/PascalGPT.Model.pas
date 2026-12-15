@@ -127,6 +127,12 @@ type
 		//
 		function SaveSafetensors(const FileName: string; ADtype: TDType = TDType.dtF32): String;
 		procedure LoadSafetensors(const FileName: string);
+		// S9 resume checkpoint: every trainable tensor (the FP64 masters) as float32, in
+		// CollectTrainableTensors order, behind a JSON header (resume position, run identity).
+		// Written to FileName.tmp and renamed, so a crash mid-save keeps the previous checkpoint.
+		procedure SaveCheckpoint(const FileName, MetaJSON: string);
+		function LoadCheckpoint(const FileName: string): Boolean;
+		class function ReadCheckpointMeta(const FileName: string; out MetaJSON: string): Boolean;
 		function ForwardBatch(const BatchTokenIds: TArray < TArray < integer >> ): TDoubleMatrix;
 		// New methods for training support
 		function ForwardBatchForTraining(const BatchTokenIds: TArray<TArray<integer>>): TDoubleMatrix;
@@ -139,7 +145,9 @@ type
 		function GetGlobalGradL2Norm: Double;
 		procedure ClipGradientsL2(MaxNorm: Double);
 		procedure ScaleGradients(ScaleFactor: Double);
-		procedure InitializeOptimizer(LearningRate, WeightDecay: Double; UseAdamW: Boolean = true);
+		// UseCUDA: float32 AdamW kernel (needed for GPU-resident weights); otherwise FP64 AdamW on the CPU.
+		// Weight decay is always decoupled (AdamW) and skips 1-D tensors (biases, LayerNorm).
+		procedure InitializeOptimizer(LearningRate, WeightDecay: Double; UseCUDA: Boolean);
 		procedure SetLearningRate(LearningRate: Double);
 		procedure SetWeightDecay(WeightDecay: Double);
 		procedure SetDropoutRate(DropoutRate: Double);
@@ -159,13 +167,23 @@ type
 		function CanFitWeightsInGPU(SafetyMargin: Single = 0.2): Boolean;
 		procedure UploadWeightsToGPU;
 		procedure DownloadWeightsFromGPU;
+		procedure SyncDirtyWeightsFromGPU;
 		procedure FreeGPUWeights;
+		// F1: training updates the FP64 master copies; the FP16 matrices (exported, cached) are
+		// only refreshed here. Call after training and before any export.
+		procedure SyncFP16FromMaster;
 
 		property ModelPath: string read FModelPath write FModelPath;
 		property FullLog: Boolean read FFullLogLevel write FFullLogLevel;
 		property TrainableTensors: TArray<TTrainableTensor> read FTrainableTensors;
 		property Vocabulary: TPascalGPTVocabulary read GetVocabulary;
 		property Config: TTransformerConfig read FConfig;
+		// Read-only access to the layers, for diagnostics (parity probe layer dumps)
+		property EmbeddingLayer: TPascalGPTEmbeddings read FEmbeddingLayer;
+		property TransformerBlocks: TArray<TPascalGPTTransformerBlock> read FTransformerBlocks;
+		property FinalLayerNorm: TLayerNorm read FFinalLayerNorm;
+		property FinalLinearLayer: TLinearLayer read FFinalLinearLayer;
+		property BatchIsolationEnabled: Boolean read FBatchIsolationEnabled;
 	end;
 
 implementation
@@ -298,12 +316,15 @@ begin
 		Result := nil;
 end;
 
-procedure TPascalGPTModel.InitializeOptimizer(LearningRate, WeightDecay: Double; UseAdamW: Boolean);
+procedure TPascalGPTModel.InitializeOptimizer(LearningRate, WeightDecay: Double; UseCUDA: Boolean);
 begin
-	if TCUDAContext.IsCUDAAvailable then
-		FOptimizer := TAdamOptimizerCUDA.Create(LearningRate, 0.9, 0.999, EPSILON, WeightDecay, UseAdamW)
+	FreeAndNil(FOptimizer); // a second trainer on the same model used to leak the first optimizer (and its GPU moments)
+	// S17: this used to pick the float32 CUDA optimizer whenever CUDA existed, so CPU runs rounded the FP64
+	// masters to float32 every step and moved every weight and gradient over PCIe twice per step.
+	if UseCUDA and TCUDAContext.IsCUDAAvailable then
+		FOptimizer := TAdamOptimizerCUDA.Create(LearningRate, 0.9, 0.999, EPSILON, WeightDecay)
 	else
-		FOptimizer := TAdamOptimizer.Create(LearningRate, 0.9, 0.999, EPSILON, WeightDecay, UseAdamW);
+		FOptimizer := TAdamOptimizer.Create(LearningRate, 0.9, 0.999, EPSILON, WeightDecay);
 end;
 
 procedure TPascalGPTModel.SetWeightDecay(WeightDecay: Double);
@@ -1318,8 +1339,11 @@ var
 	Embeddings: TDoubleMatrix;
 begin
 	FLastInputTokens := Copy(TokenIds);
-	// Convert token IDs to embeddings
-	Embeddings := FEmbeddingLayer.RunForwardSequence(TokenIds);
+	// Convert token IDs to embeddings.
+	// F14: must go through ForwardBatch, which adds the absolute positional encoding the model is
+	// trained with. RunForwardSequence is the bare lookup: validation and generation ran a
+	// different network (no APE), so val loss was meaningless (4.5 .. 10.6 for the same model).
+	Embeddings := FEmbeddingLayer.ForwardBatch(TArray<TArray<integer>>.Create(TokenIds));
 
 	// Pass embeddings through the model
 	Result := RunForwardPass(Embeddings);
@@ -1393,6 +1417,9 @@ begin
 	if Assigned(FOptimizer) then
 	begin
 		FOptimizer.Step(FTrainableTensors);
+		// S13: in GPU-resident mode the AdamW kernel updates only the GPU copies. Embedding lookup,
+		// LayerNorm, biases and every CPU-side op read the FP64 masters, so bring them up to date.
+		SyncDirtyWeightsFromGPU;
 		// NOTE: With GPU as source of truth, we skip FP16 sync during training.
 		// Weights stay on GPU. Sync happens only at checkpoints or end of training.
 		// LEGACY:
@@ -1698,11 +1725,18 @@ begin
 	SetLength(AllTensors, 0);
 	SetLength(TempMatrices, 0);
 
+	// F1: the matrices below are read from FP16 storage; bring it up to date with the trained FP64 masters
+	SyncFP16FromMaster;
+
 	try
 		// Register embedding layer
 		if Assigned(FEmbeddingLayer) then
-			RegisterMatrixTensor(AllTensors, 'model.embed_tokens.weight', ConvertAndTrack(FEmbeddingLayer.Weights,
-				 true), ADtype);
+			if Assigned(FEmbeddingLayer.MasterWeights) then
+				RegisterMatrixTensor(AllTensors, 'model.embed_tokens.weight',
+					CloneTransposeAndTrack(FEmbeddingLayer.MasterWeights), ADtype)
+			else
+				RegisterMatrixTensor(AllTensors, 'model.embed_tokens.weight', ConvertAndTrack(FEmbeddingLayer.Weights,
+					 true), ADtype);
 
 		// Transformer layers
 		for i := 0 to High(FTransformerBlocks) do
@@ -1711,7 +1745,7 @@ begin
 		// Final layers
 		RegisterBias1D(AllTensors, 'model.final_layer_norm.weight', CloneTransposeAndTrack(FFinalLayerNorm.Gamma), ADtype);
 		RegisterBias1D(AllTensors, 'model.final_layer_norm.bias', CloneTransposeAndTrack(FFinalLayerNorm.Beta), ADtype);
-		RegisterMatrixTensor(AllTensors, 'model.lm_head.weight', ConvertAndTrack(FFinalLinearLayer.Weights, true), ADtype);
+		RegisterMatrixTensor(AllTensors, 'model.lm_head.weight', CloneTransposeAndTrack(FFinalLinearLayer.GetMasterWeights), ADtype);
 		RegisterBias1D(AllTensors, 'model.lm_head.bias', TrackTemp(FFinalLinearLayer.Bias.Transpose), ADtype);
 
 		// Build header JSON
@@ -2287,6 +2321,18 @@ begin
 	AddToLog(Format('[GPU Weights] Upload complete - %d weights now protected on GPU', [Length(FTrainableTensors)]));
 end;
 
+procedure TPascalGPTModel.SyncFP16FromMaster;
+var
+	i: integer;
+begin
+	if Assigned(FEmbeddingLayer) then
+		FEmbeddingLayer.SyncFP16FromMaster;
+	for i := 0 to High(FTransformerBlocks) do
+		FTransformerBlocks[i].SyncFP16FromMaster;
+	if Assigned(FFinalLinearLayer) then
+		FFinalLinearLayer.SyncFP16FromMaster;
+end;
+
 procedure TPascalGPTModel.DownloadWeightsFromGPU;
 var
 	i: integer;
@@ -2320,6 +2366,26 @@ begin
 	end;
 
 	AddToLog('[GPU Weights] Download complete - CPU weights updated');
+end;
+
+procedure TPascalGPTModel.SyncDirtyWeightsFromGPU;
+var
+	i: integer;
+	h_Weight: TArray<Single>;
+	tempDouble: TArray<Double>;
+begin
+	for i := 0 to High(FTrainableTensors) do
+	begin
+		if not (FTrainableTensors[i].IsCPUDirty and FTrainableTensors[i].IsOnGPU and
+			 Assigned(FTrainableTensors[i].Weight)) then
+			Continue;
+		SetLength(h_Weight, SIZE_T(FTrainableTensors[i].Weight.Width) * SIZE_T(FTrainableTensors[i].Weight.Height));
+		TCUDAContext.CopyDeviceToHost(@h_Weight[0], FTrainableTensors[i].d_Weight, FTrainableTensors[i].WeightSize);
+		TCUDAMath.ConvertFloatToDoubleFast(h_Weight, tempDouble);
+		FTrainableTensors[i].Weight.AssignDyn(tempDouble, FTrainableTensors[i].Weight.Width,
+			 FTrainableTensors[i].Weight.Height);
+		FTrainableTensors[i].IsCPUDirty := False;
+	end;
 end;
 
 procedure TPascalGPTModel.FreeGPUWeights;
@@ -2356,6 +2422,128 @@ begin
 	end;
 
 	AddToLog('[GPU Weights] GPU buffers released');
+end;
+
+const
+	CHECKPOINT_MAGIC: AnsiString = 'DOLPHCK1';
+
+class function TPascalGPTModel.ReadCheckpointMeta(const FileName: string; out MetaJSON: string): Boolean;
+var
+	FS: TFileStream;
+	Magic: AnsiString;
+	Len: Integer;
+	Bytes: TBytes;
+begin
+	Result := False;
+	MetaJSON := '';
+	if not FileExists(FileName) then
+		Exit;
+	FS := TFileStream.Create(FileName, fmOpenRead or fmShareDenyWrite);
+	try
+		SetLength(Magic, Length(CHECKPOINT_MAGIC));
+		if FS.Read(Magic[1], Length(Magic)) <> Length(Magic) then
+			Exit;
+		if Magic <> CHECKPOINT_MAGIC then
+			Exit;
+		if (FS.Read(Len, SizeOf(Len)) <> SizeOf(Len)) or (Len <= 0) or (Len > 1 shl 20) then
+			Exit;
+		SetLength(Bytes, Len);
+		if FS.Read(Bytes[0], Len) <> Len then
+			Exit;
+		MetaJSON := TEncoding.UTF8.GetString(Bytes);
+		Result := True;
+	finally
+		FS.Free;
+	end;
+end;
+
+procedure TPascalGPTModel.SaveCheckpoint(const FileName, MetaJSON: string);
+var
+	FS: TFileStream;
+	TmpName: string;
+	Bytes: TBytes;
+	Len, i, W, H: Integer;
+	h_Single: TArray<Single>;
+begin
+	TmpName := FileName + '.tmp';
+	FS := TFileStream.Create(TmpName, fmCreate);
+	try
+		FS.WriteBuffer(CHECKPOINT_MAGIC[1], Length(CHECKPOINT_MAGIC));
+		Bytes := TEncoding.UTF8.GetBytes(MetaJSON);
+		Len := Length(Bytes);
+		FS.WriteBuffer(Len, SizeOf(Len));
+		FS.WriteBuffer(Bytes[0], Len);
+		Len := Length(FTrainableTensors);
+		FS.WriteBuffer(Len, SizeOf(Len));
+		for i := 0 to High(FTrainableTensors) do
+		begin
+			W := FTrainableTensors[i].Weight.Width;
+			H := FTrainableTensors[i].Weight.Height;
+			FS.WriteBuffer(W, SizeOf(W));
+			FS.WriteBuffer(H, SizeOf(H));
+			TCUDAMath.ConvertDoubleToFloatFast(FTrainableTensors[i].Weight.SubMatrix, h_Single);
+			FS.WriteBuffer(h_Single[0], Length(h_Single) * SizeOf(Single));
+		end;
+	finally
+		FS.Free;
+	end;
+	if FileExists(FileName) then
+		TFile.Delete(FileName);
+	TFile.Move(TmpName, FileName);
+end;
+
+function TPascalGPTModel.LoadCheckpoint(const FileName: string): Boolean;
+var
+	FS: TFileStream;
+	Magic: AnsiString;
+	Len, Count, i, W, H: Integer;
+	h_Single: TArray<Single>;
+	h_Double: TArray<Double>;
+begin
+	Result := False;
+	FS := TFileStream.Create(FileName, fmOpenRead or fmShareDenyWrite);
+	try
+		SetLength(Magic, Length(CHECKPOINT_MAGIC));
+		FS.ReadBuffer(Magic[1], Length(Magic));
+		if Magic <> CHECKPOINT_MAGIC then
+			Exit;
+		FS.ReadBuffer(Len, SizeOf(Len));
+		FS.Seek(Int64(Len), soCurrent); // skip the JSON header
+		FS.ReadBuffer(Count, SizeOf(Count));
+		if Count <> Length(FTrainableTensors) then
+		begin
+			AddToLog(Format('* Checkpoint has %d tensors, model has %d', [Count, Length(FTrainableTensors)]));
+			Exit;
+		end;
+		// Check every shape before touching any weight
+		for i := 0 to Count - 1 do
+		begin
+			FS.ReadBuffer(W, SizeOf(W));
+			FS.ReadBuffer(H, SizeOf(H));
+			if (W <> FTrainableTensors[i].Weight.Width) or (H <> FTrainableTensors[i].Weight.Height) then
+			begin
+				AddToLog(Format('* Checkpoint tensor %d is %dx%d, model has %dx%d', [i, W, H,
+					FTrainableTensors[i].Weight.Width, FTrainableTensors[i].Weight.Height]));
+				Exit;
+			end;
+			FS.Seek(Int64(W) * H * SizeOf(Single), soCurrent);
+		end;
+		FS.Seek(Int64(Length(CHECKPOINT_MAGIC)) + SizeOf(Len) + Len + SizeOf(Count), soBeginning);
+		for i := 0 to Count - 1 do
+		begin
+			FS.ReadBuffer(W, SizeOf(W));
+			FS.ReadBuffer(H, SizeOf(H));
+			SetLength(h_Single, Int64(W) * H);
+			FS.ReadBuffer(h_Single[0], Length(h_Single) * SizeOf(Single));
+			TCUDAMath.ConvertFloatToDoubleFast(h_Single, h_Double);
+			FTrainableTensors[i].Weight.AssignDyn(h_Double, W, H);
+		end;
+	finally
+		FS.Free;
+	end;
+	// The masters now hold the checkpoint; mirror them into the FP16 storage
+	SyncFP16FromMaster;
+	Result := True;
 end;
 
 procedure TPascalGPTModel.LoadSafetensors(const FileName: string);

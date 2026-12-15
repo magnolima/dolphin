@@ -189,6 +189,8 @@ type
 		procedure BackwardWithDetails(const UpstreamGrad: TDoubleMatrix; const States: TArray<TDoubleMatrix>;
 			 out DownstreamGrad: TDoubleMatrix);
 		function GetTrainableTensors: TArray<TTrainableTensor>;
+		// F1: copy trained FP64 masters (attention, FFN) into FP16 storage before export
+		procedure SyncFP16FromMaster;
 
 		// Weight updates and training
 		procedure UpdateWeights(LearningRate: Double);
@@ -375,16 +377,16 @@ begin
 		FGammaGrad := TDoubleMatrix.Create(Width, 1, 0);
 		FBetaGrad := TDoubleMatrix.Create(Width, 1, 0);
 	end
-	else
+	else if (FGammaGrad.Width <> Width) or (FGammaGrad.Height <> 1) then
 	begin
-		if (FGammaGrad.Width <> Width) or (FGammaGrad.Height <> 1) then
-		begin
-			FGammaGrad.ReshapeInPlace(Width, 1);
-			FBetaGrad.ReshapeInPlace(Width, 1);
-		end;
+		FGammaGrad.ReshapeInPlace(Width, 1);
+		FBetaGrad.ReshapeInPlace(Width, 1);
 		FGammaGrad.SetValue(0);
 		FBetaGrad.SetValue(0);
 	end;
+	// F23: accumulate like every other gradient (and like BackwardGPU). The reset that was here
+	// kept only the last backward's gamma/beta gradient when a step runs several backwards
+	// (UseTrueBatch per-sequence/micro-batches, GradientAccumulationSteps > 1). ZeroGrad clears them.
 
 	PGammaGrad := FGammaGrad.ScanRow(0);
 	PBetaGrad := FBetaGrad.ScanRow(0);
@@ -1943,6 +1945,15 @@ var
 		TempMatrices := TempMatrices + [Result];
 	end;
 
+	// F1: export the FP64 master the model trains and runs with (no FP16 rounding)
+	function CloneAndTrack(Master: TDoubleMatrix; DoTranspose: Boolean): TDoubleMatrix;
+	begin
+		Result := Master.Clone;
+		if DoTranspose then
+			Result.TransposeInPlace;
+		TempMatrices := TempMatrices + [Result];
+	end;
+
 	procedure SafeRegisterMatrix(const NameSuffix: string; Matrix: TDoubleMatrix);
 	begin
 		if Assigned(Matrix) then
@@ -1986,10 +1997,10 @@ begin
 	Prefix := Format('model.layers.%d.', [LayerIndex]);
 
 	// Register all tensors (works for both Transpose true and false)
-	SafeRegisterMatrix(AttentionPrefix + '.q_proj.weight', ConvertAndTrack(FAttention.QueryWeights, Transpose));
-	SafeRegisterMatrix(AttentionPrefix + '.k_proj.weight', ConvertAndTrack(FAttention.KeyWeights, Transpose));
-	SafeRegisterMatrix(AttentionPrefix + '.v_proj.weight', ConvertAndTrack(FAttention.ValueWeights, Transpose));
-	SafeRegisterMatrix(AttentionPrefix + '.o_proj.weight', ConvertAndTrack(FAttention.OutputWeights, Transpose));
+	SafeRegisterMatrix(AttentionPrefix + '.q_proj.weight', CloneAndTrack(FAttention.GetCachedQueryWeights, Transpose));
+	SafeRegisterMatrix(AttentionPrefix + '.k_proj.weight', CloneAndTrack(FAttention.GetCachedKeyWeights, Transpose));
+	SafeRegisterMatrix(AttentionPrefix + '.v_proj.weight', CloneAndTrack(FAttention.GetCachedValueWeights, Transpose));
+	SafeRegisterMatrix(AttentionPrefix + '.o_proj.weight', CloneAndTrack(FAttention.GetCachedOutputWeights, Transpose));
 	
 	// Attention projection biases (zero-filled for HuggingFace compatibility)
 	if FTransformerConfig.UseBias then
@@ -2000,9 +2011,9 @@ begin
 		SafeRegister1D(AttentionPrefix + '.o_proj.bias', CreateZeroBiasAndTrack(FTransformerConfig.EmbedDim));
 	end;
 	
-	SafeRegisterMatrix(MLPPath + '.w1.weight', ConvertAndTrack(FFeedForward.Weights1, Transpose));
+	SafeRegisterMatrix(MLPPath + '.w1.weight', CloneAndTrack(FFeedForward.GetCachedWeights1, Transpose));
 	SafeRegister1D(MLPPath + '.w1.bias', PrepareBias(FFeedForward.Bias1));
-	SafeRegisterMatrix(MLPPath + '.w2.weight', ConvertAndTrack(FFeedForward.Weights2, Transpose));
+	SafeRegisterMatrix(MLPPath + '.w2.weight', CloneAndTrack(FFeedForward.GetCachedWeights2, Transpose));
 	SafeRegister1D(MLPPath + '.w2.bias', PrepareBias(FFeedForward.Bias2));
 	SafeRegister1D(InputNorm + '.weight', PrepareBias(FLayerNorm1.Gamma));
 	SafeRegister1D(InputNorm + '.bias', PrepareBias(FLayerNorm1.Beta));
@@ -2046,6 +2057,12 @@ begin
 	FFeedForward.GetCachedWeights2;
 
 	FWeights64Dirty := False;
+end;
+
+procedure TPascalGPTTransformerBlock.SyncFP16FromMaster;
+begin
+	FAttention.SyncFP16FromMaster;
+	FFeedForward.SyncFP16FromMaster;
 end;
 
 function TPascalGPTTransformerBlock.GetTrainableTensors: TArray<TTrainableTensor>;

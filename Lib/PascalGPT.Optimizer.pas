@@ -150,126 +150,62 @@ begin
 	end;
 end;
 
+// Decoupled weight decay (AdamW) applies to weight matrices only: biases and LayerNorm gain/bias
+// (1-D tensors) are not decayed, as in GPT-2/nanoGPT. Shared by the CPU and CUDA steps.
+function DecayFor(const Tensor: TTrainableTensor; WeightDecay: Double): Double;
+begin
+	if (WeightDecay > 0) and (Tensor.Weight.Width > 1) and (Tensor.Weight.Height > 1) then
+		Result := WeightDecay
+	else
+		Result := 0;
+end;
+
+function RowPtr(M: TDoubleMatrix; y: Integer): PDouble; inline;
+begin
+	Result := PDouble(PByte(M.StartElement) + NativeInt(y) * M.LineWidth);
+end;
+
+// FP64 AdamW, one fused pass per tensor (the previous version allocated ~7 temporary matrices per
+// tensor per step). Same formula as AdamWKernel: w -= lr * (m_hat / (sqrt(v_hat) + eps) + wd * w).
 procedure TAdamOptimizer.Step(var Tensors: TArray<TTrainableTensor>);
 var
 	Tensor: TTrainableTensor;
 	M, V: TDoubleMatrix;
-	Grad: TDoubleMatrix;
-	M_Hat, V_Hat: TDoubleMatrix;
-	UpdateTerm: TDoubleMatrix;
-	SqrtV: TDoubleMatrix;
-	Denom: TDoubleMatrix;
-	ScaledGrad: TDoubleMatrix;
-	ScaledM: TDoubleMatrix;
-	ScaledV: TDoubleMatrix;
-	SqrGrad: TDoubleMatrix;
-	WeightDecayTerm: TDoubleMatrix;
+	BiasCorr1, BiasCorr2, WD, g, mt, vt: Double;
+	x, y: Integer;
+	PW, PG, PM, PV: PDouble;
 begin
 	Inc(FStep);
+	BiasCorr1 := 1.0 / (1.0 - Power(FBeta1, FStep));
+	BiasCorr2 := 1.0 / (1.0 - Power(FBeta2, FStep));
 
 	for Tensor in Tensors do
 	begin
 		if (not Assigned(Tensor.Weight)) or (not Assigned(Tensor.Grad)) then
 			Continue;
-
-		// Ensure moments exist for this tensor
 		InitMoments(Tensor.Weight);
-
 		M := FMoment1[Tensor.Weight];
 		V := FMoment2[Tensor.Weight];
-		Grad := Tensor.Grad;
-
-		// --- Adam Algorithm ---
-
-		// 1. Update biased first moment estimate
-		// m = beta1 * m + (1 - beta1) * g
-		// Operation: M.ScaleInPlace(Beta1) + Grad.Scale(1-Beta1)
-
-		// We need to be careful with creating new matrices.
-		// M := M * Beta1
-		M.ScaleInPlace(FBeta1);
-
-		// Temp := Grad * (1 - Beta1)
-		ScaledGrad := Grad.Scale(1.0 - FBeta1);
-		try
-			M.AddInPlace(ScaledGrad);
-		finally
-			ScaledGrad.Free;
-		end;
-
-		// 2. Update biased second raw moment estimate
-		// v = beta2 * v + (1 - beta2) * (g^2)
-
-		// V := V * Beta2
-		V.ScaleInPlace(FBeta2);
-
-		// SqrGrad := Grad * Grad (element-wise)
-		SqrGrad := Grad.ElementWiseMult(Grad);
-		try
-			// ScaledV := SqrGrad * (1 - Beta2)
-			ScaledV := SqrGrad.Scale(1.0 - FBeta2);
-			try
-				V.AddInPlace(ScaledV);
-			finally
-				ScaledV.Free;
+		WD := DecayFor(Tensor, FWeightDecay);
+		for y := 0 to Tensor.Weight.Height - 1 do
+		begin
+			PW := RowPtr(Tensor.Weight, y);
+			PG := RowPtr(Tensor.Grad, y);
+			PM := RowPtr(M, y);
+			PV := RowPtr(V, y);
+			for x := 0 to Tensor.Weight.Width - 1 do
+			begin
+				g := PG^;
+				mt := FBeta1 * PM^ + (1.0 - FBeta1) * g;
+				vt := FBeta2 * PV^ + (1.0 - FBeta2) * g * g;
+				PM^ := mt;
+				PV^ := vt;
+				PW^ := PW^ - FLearningRate * ((mt * BiasCorr1) / (Sqrt(vt * BiasCorr2) + FEpsilon) + WD * PW^);
+				Inc(PW);
+				Inc(PG);
+				Inc(PM);
+				Inc(PV);
 			end;
-		finally
-			SqrGrad.Free;
-		end;
-
-		// 3. Compute bias-corrected first moment estimate
-		// m_hat = m / (1 - beta1^t)
-		M_Hat := M.Scale(1.0 / (1.0 - Power(FBeta1, FStep)));
-
-		// 4. Compute bias-corrected second raw moment estimate
-		// v_hat = v / (1 - beta2^t)
-		V_Hat := V.Scale(1.0 / (1.0 - Power(FBeta2, FStep)));
-
-		try
-			// 5. Compute update term
-			// update = m_hat / (sqrt(v_hat) + epsilon)
-
-			SqrtV := V_Hat.Sqrt; // Returns new matrix
-			try
-				Denom := SqrtV.Add(FEpsilon); // Returns new matrix
-				try
-					UpdateTerm := M_Hat.ElementWiseDiv(Denom); // Returns new matrix
-				finally
-					Denom.Free;
-				end;
-			finally
-				SqrtV.Free;
-			end;
-
-			try
-				// 6. Apply weight decay using AdamW (decoupled from gradients/moments)
-				if FUseAdamW and (FWeightDecay > 0) then
-				begin
-					// update = update + weight_decay * weight
-					WeightDecayTerm := Tensor.Weight.Scale(FWeightDecay);
-					try
-						UpdateTerm.AddInPlace(WeightDecayTerm);
-					finally
-						WeightDecayTerm.Free;
-					end;
-				end;
-
-				// 7. Update weights
-				// weight = weight - learning_rate * update
-				ScaledM := UpdateTerm.Scale(FLearningRate);
-				try
-					Tensor.Weight.SubInPlace(ScaledM);
-				finally
-					ScaledM.Free;
-				end;
-
-			finally
-				UpdateTerm.Free;
-			end;
-
-		finally
-			M_Hat.Free;
-			V_Hat.Free;
 		end;
 	end;
 end;
@@ -383,7 +319,6 @@ begin
 	L_Beta1 := FBeta1;
 	L_Beta2 := FBeta2;
 	L_Eps := FEpsilon;
-	L_WD := FWeightDecay;
 
 	// Pre-compute bias corrections ONCE on CPU (much more efficient)
 	L_BiasCorr1 := 1.0 / (1.0 - Power(FBeta1, FStep));
@@ -398,6 +333,7 @@ begin
 
 		TotalSize := Tensors[i].Weight.Width * Tensors[i].Weight.Height;
 		L_Size := TotalSize;
+		L_WD := DecayFor(Tensors[i], FWeightDecay);
 
 		// 1. Ensure GPU Moments exist
 		InitMomentsGPU(Tensors[i].Weight);

@@ -81,6 +81,10 @@ type
 		OnBatchEnd: TProc<Integer, Integer, Double>; // (epoch, batch, loss)
 		OnValidation: TProc<Double, Double>; // (train_loss, val_loss)
 		ShouldStop: TFunc<Boolean>; // Return true to abort training
+		// S9 checkpoint: (epoch, next_batch, reason). Called when the run can be resumed at
+		// (epoch, next_batch): every CheckpointInterval batches, on interrupt and after each epoch.
+		// next_batch = 0 means "start of epoch"; reason is 'periodic', 'interrupt' or 'epoch'.
+		OnCheckpoint: TProc<Integer, Integer, string>;
 		{$IFDEF LLMTUNNING}
 		OnLLMOptimize: TLLMOptimizeCallback; // Receives JSON prompt, returns JSON response
 		{$ENDIF}
@@ -95,6 +99,8 @@ type
 		FConfig: TTrainingConfig;
 		FFullLogLevel: Boolean;
 		FCallbacks: TTrainingCallbacks;
+		FResumeEpoch: Integer; // S9: first epoch to run (1-based)
+		FResumeBatch: Integer; // S9: first batch of FResumeEpoch (batches before it are already trained)
 		FCurrentLR: Double;
 		FCurrentDropout: Double;
 		FLastGradNorm: Double;
@@ -127,12 +133,13 @@ type
 		procedure SetFullLog(Value: Boolean);
 		// Sentence embeddings training
 		function TrainStepSentenceEmbeddings(const Pairs: TArray<TSentencePair>; out StepTokens: Integer): Double;
-		function TrainStepInternal(const Batch: TArray<TArray<Integer>>; const ZeroGradients, ApplyUpdate: Boolean;
-			const AccumulationCount: Integer): Double;
 		{$IFDEF LLMTUNNING}
 		procedure ApplyProposedHyperparameters(HyperparameterProposal: TLLMHyperparameterProposal);
     {$ENDIF}
 	public
+		// One step; ZeroGradients/ApplyUpdate/AccumulationCount drive gradient accumulation (public for tests)
+		function TrainStepInternal(const Batch: TArray<TArray<Integer>>; const ZeroGradients, ApplyUpdate: Boolean;
+			const AccumulationCount: Integer): Double;
 		constructor Create(AModel: TPascalGPTModel; AConfig: TTrainingConfig;
 			 ASeqLen, AEmbedDim, ANumLayers, ANumHeads, AVocabSize: Integer);
 		destructor Destroy; override;
@@ -149,6 +156,9 @@ type
 		function Validate(const ValData: TArray < TArray < Integer >> ): Double;
 		// Callbacks
 		property Callbacks: TTrainingCallbacks read FCallbacks write FCallbacks;
+		// S9 resume position; set before Train. Defaults: epoch 1, batch 0.
+		property ResumeEpoch: Integer read FResumeEpoch write FResumeEpoch;
+		property ResumeBatch: Integer read FResumeBatch write FResumeBatch;
 
 		procedure ValidateWeightUpdate;
 		// Sentence embeddings support
@@ -157,7 +167,30 @@ type
 		property FullLog: Boolean read FFullLogLevel write SetFullLog;
 	end;
 
+// F3: targets laid out like the logits of a padded batch. ForwardBatchForTraining pads every
+// sequence to the longest one and stacks them, so sequence i, position j is logits row
+// i*PaddedLen + j. Padding rows get IGNORE_INDEX (no loss, no gradient).
+function BuildPaddedBatchTargets(const Targets: TArray<TArray<Integer>>; PaddedLen: Integer): TArray<Integer>;
+function CheckpointInterval(SaveEveryNSteps, NumBatches: Integer): Integer;
+
 implementation
+
+function BuildPaddedBatchTargets(const Targets: TArray<TArray<Integer>>; PaddedLen: Integer): TArray<Integer>;
+var
+	i, j: Integer;
+begin
+	SetLength(Result, Length(Targets) * PaddedLen);
+	for i := 0 to High(Result) do
+		Result[i] := IGNORE_INDEX;
+	for i := 0 to High(Targets) do
+	begin
+		if Length(Targets[i]) > PaddedLen then
+			raise Exception.CreateFmt('BuildPaddedBatchTargets: sequence %d has %d targets > padded length %d',
+				[i, Length(Targets[i]), PaddedLen]);
+		for j := 0 to High(Targets[i]) do
+			Result[i * PaddedLen + j] := Targets[i][j];
+	end;
+end;
 
 { ============================================================================
 	Auto-Batch Size Detection Functions
@@ -282,6 +315,27 @@ begin
 end;
 
 // Function to get epoch-specific configuration or fallback to defaults
+// S9: checkpoint interval in batches. SaveEveryNSteps > 0 = fixed; < 0 = off (returns 0);
+// 0 (default) = auto: a share of the epoch that shrinks as epochs get longer, at least 50 batches.
+function CheckpointInterval(SaveEveryNSteps, NumBatches: Integer): Integer;
+var
+	Pct: Double;
+begin
+	if SaveEveryNSteps < 0 then
+		Exit(0);
+	if SaveEveryNSteps > 0 then
+		Exit(Min(SaveEveryNSteps, Max(1, NumBatches)));
+	if NumBatches < 10000 then
+		Pct := 0.10
+	else if NumBatches < 50000 then
+		Pct := 0.05
+	else if NumBatches < 100000 then
+		Pct := 0.02
+	else
+		Pct := 0.01;
+	Result := Max(50, Round(NumBatches * Pct));
+end;
+
 function GetEpochConfig(const TrainingConfig: TTrainingConfig; CurrentEpoch: Integer): TEpochSettings;
 var
 	i: Integer;
@@ -314,6 +368,8 @@ var
 begin
 	inherited Create;
 	FModel := AModel;
+	FResumeEpoch := 1;
+	FResumeBatch := 0;
 	FConfig := AConfig;
 	FSeqLen := ASeqLen;
 	FEmbedDim := AEmbedDim;
@@ -329,16 +385,21 @@ begin
 	FCurrentLR := DefaultSettings.LearningRate;
 	FCurrentDropout := DefaultSettings.DropoutRate;
 	FLastGradNorm := 0.0;
-	FModel.SetBatchIsolationEnabled(FConfig.IsolateBatchAttention);
+	// F2: sequences in a batch are independent samples. Without isolation every token also attended
+	// to the (padded) sequences before it in the stacked batch, so training optimised a different
+	// network from the one evaluated and exported. Isolation is therefore always on.
+	if not FConfig.IsolateBatchAttention then
+		AddToLog('* IsolateBatchAttention=false is ignored: batched sequences are always isolated (F2).');
+	FConfig.IsolateBatchAttention := True;
+	FModel.SetBatchIsolationEnabled(True);
 	
 	// Initialize early stopping state
 	FBestValLoss := MaxDouble;  // Initialize to worst possible value
 	FBestEpoch := 0;
 	FEarlyStopCounter := 0;
 
-	// Initialize optimizer in the model
-	// If decay > 0 than we use AdamW, otherwise Adam
-	FModel.InitializeOptimizer(FCurrentLR, DefaultSettings.WeightDecay, DefaultSettings.WeightDecay > 0);
+	// Initialize optimizer in the model: CUDA (float32) for GPU training, FP64 on the CPU otherwise
+	FModel.InitializeOptimizer(FCurrentLR, DefaultSettings.WeightDecay, FConfig.UseGPUTraining);
 
 	// Initialize training logger if enabled
 	if AConfig.EnableTrainingLog then
@@ -872,6 +933,9 @@ begin
 	begin
 		var CpuOnlyCfg := TCUDAMath.Config;
 		CpuOnlyCfg.MinFLOPs := High(Int64) div 4; // effectively disables GPU dispatch by FLOPs threshold
+		// F13: ForceCUDA bypasses every threshold (ShouldUseCUDA_FLOPs), so it must be cleared too;
+		// otherwise a "CPU" run still does every MatMul/Softmax on the GPU in float32.
+		CpuOnlyCfg.ForceCUDA := False;
 		TCUDAMath.Config := CpuOnlyCfg;
 		AddToLog('[CPU Dispatch] Forcing CPU math path (TCUDAMath CUDA auto-dispatch disabled).');
 	end;
@@ -884,15 +948,29 @@ begin
 	// Compute number of mini-batches using ceil division
 	NumBatches := (NumSamples + FConfig.BatchSize - 1) div FConfig.BatchSize;
 
-	// Clamp SaveEveryNSteps to ensure it triggers gracefully
-	if FConfig.SaveEveryNSteps > 0 then
+	// S9: checkpoint interval (see CheckpointInterval); interrupt and epoch end always checkpoint
+	var
+	CkptEvery := 0;
+	if Assigned(FCallbacks.OnCheckpoint) then
 	begin
-		if (FConfig.SaveEveryNSteps > NumBatches) or (FConfig.SaveEveryNSteps = 1) then
-		begin
-			AddToLog(Format('Adjusting SaveEveryNSteps from %d to %d (NumBatches) for practical triggering.', [FConfig.SaveEveryNSteps, NumBatches]));
-			FConfig.SaveEveryNSteps := NumBatches;
-		end;
+		CkptEvery := CheckpointInterval(FConfig.SaveEveryNSteps, NumBatches);
+		if CkptEvery = 0 then
+			AddToLog('* Checkpoint: periodic saves off (SaveEveryNSteps < 0); interrupt and epoch end still save')
+		else if FConfig.SaveEveryNSteps = 0 then
+			AddToLog(Format('* Checkpoint every %d steps (%.0f%% of %d, auto)', [CkptEvery, 100.0 * CkptEvery / NumBatches,
+				NumBatches]))
+		else
+			AddToLog(Format('* Checkpoint every %d steps (SaveEveryNSteps)', [CkptEvery]));
 	end;
+	if (FResumeEpoch < 1) or (FResumeBatch < 0) or (FResumeBatch >= NumBatches) then
+	begin
+		AddToLog(Format('* Resume position epoch %d batch %d is out of range; starting at epoch %d batch 0',
+			[FResumeEpoch, FResumeBatch, Max(1, FResumeEpoch)]));
+		FResumeEpoch := Max(1, FResumeEpoch);
+		FResumeBatch := 0;
+	end;
+	var
+	FirstStepOfRun := True;
 
 	var
 	EmaSpan := 20; // tweakable, but >= 1
@@ -968,7 +1046,7 @@ begin
 	FTotalStopwatch.Reset;
 	FTotalStopwatch.Start;
 
-	for Epoch := 1 to FConfig.Epochs do
+	for Epoch := FResumeEpoch to FConfig.Epochs do
 	begin
 		// Get current epoch configuration
 		CurrentEpochConfig := GetEpochConfig(FConfig, Epoch);
@@ -1002,8 +1080,15 @@ begin
 		if TCUDAContext.IsCUDAAvailable then
 			TCUDAMath.ResetTransferStats;
 
-		// Batch loop
-		for BatchIdx := 0 to NumBatches - 1 do
+		// Batch loop (S9: a resumed epoch skips the batches already trained)
+		var
+		FirstBatch := 0;
+		if (Epoch = FResumeEpoch) and (FResumeBatch > 0) then
+		begin
+			FirstBatch := FResumeBatch;
+			AddToLog(Format('* Resuming epoch %d at step %d/%d', [Epoch, FirstBatch + 1, NumBatches]));
+		end;
+		for BatchIdx := FirstBatch to NumBatches - 1 do
 		begin
 			// Compute start index for this batch
 			StartIdx := BatchIdx * FConfig.BatchSize;
@@ -1078,6 +1163,15 @@ begin
 			begin
 				AddToLog(' ** Training interrupted by user signal.');
 				TrainingInterrupted := true;
+				// S9: this batch's update is applied, so resume at the next one. A partially accumulated
+				// gradient (GradientAccumulationSteps > 1) is dropped.
+				if Assigned(FCallbacks.OnCheckpoint) then
+				begin
+					if BatchIdx + 1 < NumBatches then
+						FCallbacks.OnCheckpoint(Epoch, BatchIdx + 1, 'interrupt')
+					else
+						FCallbacks.OnCheckpoint(Epoch + 1, 0, 'interrupt');
+				end;
 				// if FFullLogLevel then VerifyGPUStatus;
 				Break; // Break batch loop
 			end;
@@ -1103,7 +1197,7 @@ begin
 				EMA := EmaAlpha * Loss + (1.0 - EmaAlpha) * EMA;
 
 			// Global EMA: never resets between epochs (true training trend)
-			if (Epoch = 1) and (BatchesSeen = 1) then
+			if FirstStepOfRun then
 				EMAGlobal := Loss
 			else
 				EMAGlobal := EmaAlpha * Loss + (1.0 - EmaAlpha) * EMAGlobal;
@@ -1142,12 +1236,18 @@ begin
 				FLastStepLog := LStepLog;
 			{$ENDIF}
 
-			AddToLog(TimeToStr(Now) + Format('> Epoch %d: ** Step %d/%d | batch loss=%.4f | avg=%.4f | EMA=%.4f | [GPU: %.0f tok/s | Global: %.0f tok/s]',
+			AddToLog(TimeToStr(Now) + Format('> Epoch %d: ** Step %d/%d | batch loss=%.4f | avg=%.4f | EMA=%.4f | [step: %.0f tok/s | global: %.0f tok/s]',
 				 [Epoch, BatchesSeen, NumBatches, Loss, (EpochLoss / BatchesSeen), EMA, TokensPerSec, GlobalTokensPerSec]));
 			{$IFDEF DEBUGLOG}
 			if FFullLogLevel then
 				VerifyGPUStatus;
 			{$ENDIF}
+
+			FirstStepOfRun := False;
+
+			// S9: periodic checkpoint (the last batch of the epoch is covered by the epoch checkpoint)
+			if (CkptEvery > 0) and ((BatchIdx + 1) mod CkptEvery = 0) and (BatchIdx + 1 < NumBatches) then
+				FCallbacks.OnCheckpoint(Epoch, BatchIdx + 1, 'periodic');
 
 			if (FConfig.CacheClearEveryNSteps > 0) and (BatchesSeen mod FConfig.CacheClearEveryNSteps = 0) then
 				FModel.TempClearAllCaches;
@@ -1211,6 +1311,9 @@ begin
 
 		if Assigned(FCallbacks.OnEpochEnd) then
 			FCallbacks.OnEpochEnd(Epoch, EpochLoss);
+		// S9: epoch done; a resume starts the next one (Epoch + 1 > Epochs means the run is complete)
+		if Assigned(FCallbacks.OnCheckpoint) then
+			FCallbacks.OnCheckpoint(Epoch + 1, 0, 'epoch');
 		if Assigned(FCallbacks.OnValidation) then
 			FCallbacks.OnValidation(EpochLoss, ValLoss);
 
@@ -1269,6 +1372,9 @@ begin
 		FModel.FreeGPUWeights;
 		AddToLog('[GPU Weights] ? Weights synchronized to CPU and GPU resident buffers released');
 	end;
+
+	// F1: mirror the trained FP64 masters into the FP16 storage used by exports and caches
+	FModel.SyncFP16FromMaster;
 
 	// Log training completion
 	if Assigned(FTrainingLogger) then
@@ -1611,17 +1717,11 @@ begin
 				if MicroTokens > MaxMicroTokens then MaxMicroTokens := MicroTokens;
 				if BudgetLimited then Inc(BudgetLimitedCount);
 
-				SetLength(FlatTargets, MicroTokens);
-				Offset := 0;
+				// F3: targets in the padded logits layout (row m*MaxLen + j)
+				N := 0;
 				for m := 0 to MicroCount - 1 do
-				begin
-					N := Length(AllTargets[m]);
-					if N > 0 then
-					begin
-						Move(AllTargets[m][0], FlatTargets[Offset], N * SizeOf(Integer));
-						Inc(Offset, N);
-					end;
-				end;
+					N := Max(N, Length(AllInputs[m]));
+				FlatTargets := BuildPaddedBatchTargets(AllTargets, N);
 				ValidateInputsTokenIds(AllInputs);
 				ValidateTargetTokenIds(FlatTargets);
 
@@ -1749,6 +1849,15 @@ begin
 			Inc(Offset, N - 1);
 			Inc(j);
 		end;
+	end;
+	// F3: the logits of a multi-sequence batch are padded (row i*MaxLen + j); packed targets
+	// scored target t against row t, i.e. mostly against the wrong sequence/position.
+	if ValidSeqs > 1 then
+	begin
+		N := 0;
+		for j := 0 to High(AllInputs) do
+			N := Max(N, Length(AllInputs[j]));
+		FlatTargets := BuildPaddedBatchTargets(AllTargets, N);
 	end;
 	ValidateInputsTokenIds(AllInputs);
 	ValidateTargetTokenIds(FlatTargets);

@@ -1,4 +1,4 @@
-{ ===============================================================================
+﻿{ ===============================================================================
 	Dolphin 🐬 PascalGPT is a Delphi-native framework for building and evaluating
 	GPT-style models.
 	It's designed for developers who want full control over tokenization, vocabulary,
@@ -64,7 +64,14 @@ type
 		class function OpenTokensDatabase: Boolean; static;
 		class function OpenWordsFrequencyDatabase: Boolean; static;
 		class procedure DeleteTokensAndMergeCache;
+		class var FCacheDir: string;
+		class procedure DeleteDBFiles(const AName: string);
 	public
+		// S9: folder holding this model's cache DBs (model\<dataset>\cache\). Empty = working folder
+		// (legacy behaviour, kept for the other demos). Set it before any database is opened.
+		class procedure SetCacheDir(const ADir: string);
+		class property CacheDir: string read FCacheDir;
+		class function DBFile(const AName: string): string;
 		class var ConnWordsFrequency: TFDConnection;
 		class var ConnTokens: TFDConnection;
 		class var ConnEmbeddings: TFDConnection;
@@ -89,7 +96,6 @@ type
 		/// ---
 		class procedure SaveEmbedding(TokenID: Integer; const TokenText: string; const Embedding: TArray<Double>);
 		class procedure ExportEmbeddingsToNPY(const FileName: string);
-		class procedure ExportHFVocabMerges(const OutputDir: string);
 		class procedure StoreEmbeddingsToCache(const AConfig: TEmbeddingConfig;
 			 const ATokenDictionary: TDictionary<Integer, string>; AWeights: TDoubleMatrix); static;
 		class procedure StoreTrainingSequences(const TrainData, ValData: TArray < TArray < Integer >> );
@@ -109,6 +115,35 @@ begin
 		ConnWordsFrequency.Free;
 	if Assigned(ConnEmbeddings) then
 		ConnEmbeddings.Free;
+end;
+
+class procedure TPascalGPTStorage.SetCacheDir(const ADir: string);
+begin
+	CloseDatabases;
+	FCacheDir := ADir;
+	if FCacheDir <> '' then
+		ForceDirectories(FCacheDir);
+end;
+
+class function TPascalGPTStorage.DBFile(const AName: string): string;
+begin
+	if FCacheDir = '' then
+		Result := AName
+	else
+		Result := TPath.Combine(FCacheDir, AName);
+end;
+
+// SQLite runs in WAL mode: a stale -wal/-shm left next to a deleted database must go too.
+class procedure TPascalGPTStorage.DeleteDBFiles(const AName: string);
+var
+	F, Ext: string;
+begin
+	for Ext in TArray<string>.Create('', '-wal', '-shm') do
+	begin
+		F := DBFile(AName) + Ext;
+		if FileExists(F) and (not DeleteFile(F)) then
+			Writeln(Format('Could not delete "%s" (in use?)', [F]));
+	end;
 end;
 
 class function TPascalGPTStorage.TryCreateWordFrequencyCache: Boolean;
@@ -174,6 +209,9 @@ begin
 	AConnection.Params.Add('StringFormat=Unicode');
 	AConnection.Params.Add('LockingMode=Normal');
 	AConnection.Params.Add('Pooled=False');
+	// F30: FireDAC trims trailing spaces from strings by default, so the space token (and any token ending
+	// in a space) was stored as '' and came back empty: decoding after a reload lost every space.
+	AConnection.FormatOptions.StrsTrim := False;
 	AConnection.Connected := True;
 	AConnection.ExecSQL('PRAGMA encoding = "UTF-8";');
 	AConnection.ExecSQL('PRAGMA journal_mode = WAL;');
@@ -189,7 +227,7 @@ begin
 	end;
 	Result := False;
 	try
-		SetupDatabase(ConnEmbeddings, EMBEDDINGS_DB);
+		SetupDatabase(ConnEmbeddings, DBFile(EMBEDDINGS_DB));
 		Result := True;
 	except
 		raise Exception.Create('Embeddings database could not be created or opened.');
@@ -205,7 +243,7 @@ begin
 	end;
 	Result := False;
 	try
-		SetupDatabase(ConnTokens, TOKENIZATION_DB);
+		SetupDatabase(ConnTokens, DBFile(TOKENIZATION_DB));
 		Result := True;
 	except
 		raise Exception.Create('Tokenization database could not be created or opened.');
@@ -221,7 +259,7 @@ begin
 	end;
 	Result := False;
 	try
-		SetupDatabase(ConnWordsFrequency, WORDSFREQUENCY_DB);
+		SetupDatabase(ConnWordsFrequency, DBFile(WORDSFREQUENCY_DB));
 		Result := True;
 	except
 		raise Exception.Create('WordsFrequency database could not be created or opened.');
@@ -285,10 +323,13 @@ var
 	LoadFromCache: Boolean;
 begin
 	Result := False;
-	LoadFromCache := Meta.LoadFromCache;
+	// Meta is an "out" parameter: its incoming contents are undefined (callers pass an uninitialized
+	// local). Clear it BEFORE TryCreateEmbeddingCache, which seeds the Meta table from it when the table
+	// is empty; seeding it with stack garbage made the next run report a bogus cached model
+	// (e.g. VocabSize 1935522743, EmbedDim 32758) and crash if the user accepted it.
+	LoadFromCache := False;
+	Meta := Default(TEmbeddingConfig);
 	TryCreateEmbeddingCache(Meta);
-	// magno
-	FillChar(Meta, SizeOf(Meta), 0);
 
 	OpenEmbeddingsDatabase();
 
@@ -309,7 +350,9 @@ begin
 			Meta.ModelStage := Q.FieldByName('ModelStage').AsString;
 			Meta.LoadFromCache := LoadFromCache;
 		end;
-		Result := Meta.EmbedDim > 0;
+		// Accept only a plausible configuration (older runs may have stored a garbage row)
+		Result := (Meta.EmbedDim > 0) and (Meta.EmbedDim <= 65536) and (Meta.VocabSize > 0) and
+			(Meta.VocabSize <= 1000000) and (Meta.MaxSeqLength > 0) and (Meta.MaxSeqLength <= 1048576);
 	finally
 		Q.Close;
 		Q.Free;
@@ -323,10 +366,8 @@ begin
 	if Assigned(MergeCache) then
 		FreeAndNil(MergeCache);
 
-	if FileExists(TOKENIZATION_DB) and (not DeleteFile(TOKENIZATION_DB)) then
-		Exit;
-	if FileExists(WORDSFREQUENCY_DB) and (not DeleteFile(WORDSFREQUENCY_DB)) then
-		Exit;
+	DeleteDBFiles(TOKENIZATION_DB);
+	DeleteDBFiles(WORDSFREQUENCY_DB);
 end;
 
 class procedure TPascalGPTStorage.ResetCachedDatabases;
@@ -335,9 +376,7 @@ begin
 	CloseDatabase(dtWordsFrequency);
 	CloseDatabase(dtTokens);
 	try
-		if FileExists(EMBEDDINGS_DB) then
-			if not DeleteFile(EMBEDDINGS_DB) then
-				Writeln('Is sEmbedding cache in use?');
+		DeleteDBFiles(EMBEDDINGS_DB);
 
 		DeleteTokensAndMergeCache;
 
@@ -472,7 +511,7 @@ var
 	Key: string;
 begin
 	EnsureMergeCache;
-	Key := TokenA + '|' + TokenB;
+	Key := TokenA + #9 + TokenB; // #9 never occurs raw in a token string ('|' does)
 	if MergeCache.ContainsKey(Key) then
 		Exit;
 
@@ -566,87 +605,6 @@ begin
 		Query.Free;
 		CloseDatabase(dtEmbeddings);
 	end;
-end;
-
-class procedure TPascalGPTStorage.ExportHFVocabMerges(const OutputDir: string);
-var
-	Query: TFDQuery;
-	StringWriter: TStringWriter;
-	JsonWriter: TJsonTextWriter;
-	TextWriter: TStreamWriter;
-	FileVocab, FileMerges: string;
-begin
-	if not TDirectory.Exists(OutputDir) then
-		TDirectory.CreateDirectory(OutputDir);
-
-	FileVocab := TPath.Combine(OutputDir, 'vocab.json');
-	FileMerges := TPath.Combine(OutputDir, 'merges.txt');
-
-	OpenTokensDatabase();
-	try
-		// --- Export vocab.json using streaming API ---
-		Query := TFDQuery.Create(nil);
-		StringWriter := TStringWriter.Create;
-		JsonWriter := TJsonTextWriter.Create(StringWriter);
-		try
-			Query.Connection := ConnTokens;
-			Query.SQL.Text := 'SELECT token, id FROM tokens ORDER BY id;';
-			Query.Open;
-
-			// Configure JSON writer
-			JsonWriter.Formatting := TJsonFormatting.None; // Compact format for smaller file size
-
-			// Start writing the JSON object
-			JsonWriter.WriteStartObject;
-
-			while not Query.EOF do
-			begin
-				JsonWriter.WritePropertyName(Query.Fields[0].AsString);
-				JsonWriter.WriteValue(Query.Fields[1].AsInteger);
-				Query.Next;
-			end;
-
-			// End the JSON object
-			JsonWriter.WriteEndObject;
-
-			// Write to file (UTF-8 without BOM for HuggingFace compatibility)
-			var UTF8NoBOM := TUTF8Encoding.Create(False);
-			try
-				TFile.WriteAllText(FileVocab, StringWriter.ToString, UTF8NoBOM);
-			finally
-				UTF8NoBOM.Free;
-			end;
-		finally
-			Query.Free;
-			JsonWriter.Free;
-			StringWriter.Free;
-		end;
-
-		// --- Export merges.txt ---
-		Query := TFDQuery.Create(nil);
-		var UTF8NoBOM := TUTF8Encoding.Create(False);
-		TextWriter := TStreamWriter.Create(FileMerges, False, UTF8NoBOM);
-		try
-			Query.Connection := ConnTokens;
-			Query.SQL.Text := 'SELECT token_a, token_b FROM merges ORDER BY merge_order;';
-			Query.Open;
-
-			TextWriter.WriteLine('#version: 0.2');
-			while not Query.EOF do
-			begin
-				TextWriter.WriteLine(Format('%s %s', [Query.Fields[0].AsString, Query.Fields[1].AsString]));
-				Query.Next;
-			end;
-		finally
-			Query.Free;
-			TextWriter.Free;
-			UTF8NoBOM.Free;
-		end;
-	finally
-		CloseDatabase(dtTokens);
-	end;
-
-	Writeln(Format('Exported Hugging Face vocabulary to %s', [OutputDir]));
 end;
 
 class procedure TPascalGPTStorage.LoadEmbeddingsFromDB(const AConfig: TEmbeddingConfig;
@@ -939,7 +897,7 @@ var
 	EmbData: TBytes;
 begin
 	Result := False;
-	if not FileExists(TOKENIZATION_DB) then
+	if not FileExists(DBFile(TOKENIZATION_DB)) then
 		Exit;
 	if not OpenTokensDatabase then
 		Exit;
@@ -1083,14 +1041,20 @@ begin
 		end;
 		Query.Close;
 
+		// F30: ids 0..255 are the bytes themselves by definition. Databases written before the StrsTrim fix
+		// hold '' for the space token (and trimmed copies of other whitespace bytes): restore them.
+		if Length(AIdToBytes) >= 256 then
+			for TokenId := 0 to 255 do
+				AIdToBytes[TokenId] := TBytes.Create(Byte(TokenId));
+
 		// Now load merges in order
 		Query.SQL.Text := 'SELECT token_a, token_b FROM merges ORDER BY merge_order';
 		Query.Open;
 
 		while not Query.EOF do
 		begin
-			// Format: token_a|token_b (for later parsing by BPEProcessor)
-			Result.Add(Query.Fields[0].AsString + '|' + Query.Fields[1].AsString);
+			// Format: token_a #9 token_b (for later parsing by BPEProcessor; '|' can be part of a token)
+			Result.Add(Query.Fields[0].AsString + #9 + Query.Fields[1].AsString);
 			Query.Next;
 		end;
 		Query.Close;

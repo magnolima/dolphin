@@ -18,9 +18,10 @@
 	such as Create(rows, cols). Source:	https://github.com/mikerabat/mrmath/wiki
 	===============================================================================
 
-	NOTE: This BPE implementation uses pure byte-level tokenization (spaces are treated as separate tokens).
-	To ensure full compatibility with GPT-2 / Hugging Face merges, the tokenizer must be adjusted to encode
-	leading spaces as part of the following token (e.g., "Ġword" instead of " word").
+	NOTE: Byte-level BPE. Text is split with the GPT-2 pattern (GPT2_REGEX_PATTERN), so a leading space
+	belongs to the word after it (' word'); the merges are learned from those same pre-tokens
+	(TPascalGPTDataset.CountPreTokens), so ' word' can become one token. ExportHFTokenizer writes the
+	tokens through the GPT-2 byte map ('Ġword').
 	=============================================================================== }
 unit PascalGPT.BPETokenizer;
 
@@ -34,6 +35,8 @@ uses
 	System.StrUtils,
 	System.Math,
 	System.RegularExpressions,
+	System.IOUtils,
+	System.JSON,
 	PascalGPT.Types,
 	PascalGPT.Helpers,
 	PascalGPT.Storage;
@@ -76,7 +79,7 @@ type
 		constructor Create(AWordFrequencies: TDictionary<string, Integer>);
 		destructor Destroy; override;
 		function BytesToString(const B: TBytes): string; // UTF-8 to string
-		function EscapeBytesForDisplay(const B: TBytes): string; // For logging/saving
+		function EscapeBytesForDisplay(const B: TBytes; LegacyBackslash: Boolean = False): string; // For logging/saving
 		procedure BuildMergeRules(const AVocabSize, AMinFrequency: Integer);
 		function ApplyMergeToWordCopy(const ATokens: TArray<Integer>; const PairToMerge: TPairMerge;
 			 const NewTokenId: Integer): TArray<Integer>;
@@ -85,6 +88,11 @@ type
 		procedure SaveRules(const FileName: string);
 		procedure LoadRules(const FileName: string);
 		procedure LoadMergesFromDB;
+		// Phase 3: Hugging Face tokenizer files (tokenizer.json for PreTrainedTokenizerFast, plus GPT-2
+		// style vocab.json/merges.txt, tokenizer_config.json, special_tokens_map.json) written from the
+		// in-memory byte vocabulary and merge ranks. Returns the number of ids whose bytes duplicate an
+		// earlier id (HF cannot represent those; should be 0).
+		function ExportHFTokenizer(const OutputDir: string; ModelMaxLength: Integer): Integer;
 		//
 		property FullLog: Boolean read FFullLogLevel;
 		property IdToBytes: TArray<TBytes> read FIdToBytes write FIdToBytes;
@@ -207,14 +215,18 @@ begin
 	Result := Encoding.GetString(B, 0, Length(B));
 end;
 
-function TBPEProcessor.EscapeBytesForDisplay(const B: TBytes): string;
+// Token text as stored in the tokens/merges tables: printable ASCII as is, every other byte as \xNN.
+// S21: the backslash itself is written as \x5C too, so a token holding the text '\x41' no longer reads
+// back as 'A'. LegacyBackslash = True gives the old form (raw '\'), still found in databases written
+// before the fix; LoadMergesFromDB accepts both.
+function TBPEProcessor.EscapeBytesForDisplay(const B: TBytes; LegacyBackslash: Boolean = False): string;
 var
 	I: Integer;
 begin
 	Result := '';
 	for I := 0 to High(B) do
 	begin
-		if (B[I] >= 32) and (B[I] <= 126) then
+		if (B[I] >= 32) and (B[I] <= 126) and ((B[I] <> Ord('\')) or LegacyBackslash) then
 			Result := Result + Chr(B[I])
 		else
 			Result := Result + Format('\x%.2x', [B[I]]);
@@ -1051,11 +1063,10 @@ begin
 			end
 			else if InVocab then
 			begin
-				Parts := Line.Split(['=']);
-				if Length(Parts) = 2 then
+				// split on the first '=' only: the token text may contain '=' itself
+				if (Line.IndexOf('=') > 0) and TryStrToInt(Line.Substring(0, Line.IndexOf('=')), Id) then
 				begin
-					Id := StrToInt(Parts[0]);
-					ByteStr := Parts[1];
+					ByteStr := Line.Substring(Line.IndexOf('=') + 1);
 					// Parse escaped bytes back to TBytes (implement parser for \xHH)
 					var
 					Bytes := ParseEscapedBytes(ByteStr);
@@ -1104,13 +1115,17 @@ begin
 		try
 			for I := 0 to High(FIdToBytes) do
 				TokenToId.AddOrSetValue(EscapeBytesForDisplay(FIdToBytes[I]), I);
+			// S21: databases written before the backslash fix store '\' raw; accept that spelling too
+			for I := 0 to High(FIdToBytes) do
+				TokenToId.TryAdd(EscapeBytesForDisplay(FIdToBytes[I], True), I);
 
 			FNextTokenID := Length(FIdToBytes);
 
-			// Process each merge line (format: token_a|token_b)
+			// Process each merge line (format: token_a #9 token_b; tab is always escaped inside a token, while
+			// '|', the old separator, is a printable byte that a merged token can contain)
 			for Line in MergeLines do
 			begin
-				Parts := Line.Split(['|']);
+				Parts := Line.Split([#9]);
 				if Length(Parts) <> 2 then
 					Continue;
 
@@ -1185,6 +1200,218 @@ begin
 			 (Collisions / Total) * 100]));
 	finally
 		Seen.Free;
+	end;
+end;
+
+{ Hugging Face export }
+
+// GPT-2 bytes_to_unicode: printable Latin-1 bytes map to themselves, the rest to U+0100.. in order.
+function GPT2ByteToUnicode: TArray<Char>;
+var
+	b, n: Integer;
+begin
+	SetLength(Result, 256);
+	n := 0;
+	for b := 0 to 255 do
+		if ((b >= Ord('!')) and (b <= Ord('~'))) or ((b >= $A1) and (b <= $AC)) or ((b >= $AE) and (b <= $FF)) then
+			Result[b] := Char(b)
+		else
+		begin
+			Result[b] := Char(256 + n);
+			Inc(n);
+		end;
+end;
+
+function TBPEProcessor.ExportHFTokenizer(const OutputDir: string; ModelMaxLength: Integer): Integer;
+const
+	// Dolphin's PreTokenize regex (GPT2_REGEX_PATTERN, run by Delphi's PCRE without UCP: \s is ASCII
+	// whitespace) written with explicit ASCII classes so Oniguruma matches the same way.
+	WS = '\t\n\x0B\f\r ';
+	HF_SPLIT_REGEX = '''s|''t|''re|''ve|''m|''ll|''d| ?\p{L}+| ?\p{N}+| ?[^' + WS + '\p{L}\p{N}]+|[' + WS +
+		']+(?![^' + WS + '])|[' + WS + ']+';
+var
+	ByteMap: TArray<Char>;
+	TokStr: TArray<string>;
+	Seen: TDictionary<string, Integer>;
+	Id, i: Integer;
+	S: string;
+	Vocab, VocabCopy, Model, Root, Obj, Norm, Pre, Dec, Cfg, Map: TJSONObject;
+	MergesArr, Added, Normalizers, PreTokenizers: TJSONArray;
+	MergeLines: TStringList;
+	Utf8: TEncoding;
+	ST: TSpecialToken;
+
+	function Mapped(const B: TBytes): string;
+	var
+		k: Integer;
+	begin
+		SetLength(Result, Length(B));
+		for k := 0 to High(B) do
+			Result[k + 1] := ByteMap[B[k]];
+	end;
+
+	function ReplaceNormalizer(const Pattern: string; IsRegex: Boolean; const Content: string): TJSONObject;
+	var
+		P: TJSONObject;
+	begin
+		Result := TJSONObject.Create;
+		Result.AddPair('type', 'Replace');
+		P := TJSONObject.Create;
+		if IsRegex then
+			P.AddPair('Regex', Pattern)
+		else
+			P.AddPair('String', Pattern);
+		Result.AddPair('pattern', P);
+		Result.AddPair('content', Content);
+	end;
+
+	procedure Save(const Name: string; J: TJSONValue);
+	begin
+		TFile.WriteAllText(TPath.Combine(OutputDir, Name), J.ToJSON, Utf8);
+	end;
+
+begin
+	Result := 0;
+	ForceDirectories(OutputDir);
+	ByteMap := GPT2ByteToUnicode;
+	Utf8 := TUTF8Encoding.Create(False);
+	Seen := TDictionary<string, Integer>.Create;
+	Root := TJSONObject.Create;
+	Cfg := TJSONObject.Create;
+	Map := TJSONObject.Create;
+	VocabCopy := TJSONObject.Create;
+	MergeLines := TStringList.Create;
+	try
+		// token strings: specials by name, everything else by its bytes through the GPT-2 byte map
+		SetLength(TokStr, Length(FIdToBytes));
+		Vocab := TJSONObject.Create;
+		for Id := 0 to High(FIdToBytes) do
+		begin
+			if TSpecialTokens.IsSpecialToken(Id) then
+				S := TSpecialTokens.GetSpecialTokenName(Id)
+			else
+				S := Mapped(FIdToBytes[Id]);
+			TokStr[Id] := S;
+			if (S = '') or Seen.ContainsKey(S) then
+			begin
+				Inc(Result); // duplicate bytes (or empty): HF vocab keys must be unique
+				Continue;
+			end;
+			Seen.Add(S, Id);
+			Vocab.AddPair(S, TJSONNumber.Create(Id));
+			VocabCopy.AddPair(S, TJSONNumber.Create(Id));
+		end;
+
+		MergesArr := TJSONArray.Create;
+		MergeLines.Add('#version: 0.2');
+		for i := 0 to FMerges.Count - 1 do // list order = merge rank
+		begin
+			S := TokStr[FMerges[i].Pair.First] + ' ' + TokStr[FMerges[i].Pair.Second];
+			MergesArr.Add(S);
+			MergeLines.Add(S);
+		end;
+
+		Model := TJSONObject.Create;
+		Model.AddPair('type', 'BPE');
+		Model.AddPair('dropout', TJSONNull.Create);
+		Model.AddPair('unk_token', TJSONNull.Create); // byte-level: every byte has an id
+		Model.AddPair('continuing_subword_prefix', TJSONNull.Create);
+		Model.AddPair('end_of_word_suffix', TJSONNull.Create);
+		Model.AddPair('fuse_unk', TJSONBool.Create(False));
+		Model.AddPair('byte_fallback', TJSONBool.Create(False));
+		Model.AddPair('ignore_merges', TJSONBool.Create(False));
+		Model.AddPair('vocab', Vocab);
+		Model.AddPair('merges', MergesArr);
+
+		Added := TJSONArray.Create;
+		for ST := Low(TSpecialToken) to High(TSpecialToken) do
+		begin
+			Obj := TJSONObject.Create;
+			Obj.AddPair('id', TJSONNumber.Create(Ord(ST)));
+			Obj.AddPair('content', TSpecialTokens.TokenNames[ST]);
+			Obj.AddPair('single_word', TJSONBool.Create(False));
+			Obj.AddPair('lstrip', TJSONBool.Create(False));
+			Obj.AddPair('rstrip', TJSONBool.Create(False));
+			Obj.AddPair('normalized', TJSONBool.Create(False));
+			Obj.AddPair('special', TJSONBool.Create(True));
+			Added.Add(Obj);
+		end;
+
+		// normalizer = PascalGPT.Vocabulary.PreprocessText: trim chars <= ' ', collapse runs of
+		// space/tab/CR/LF to one space, lowercase A-Z only (not other letters)
+		Normalizers := TJSONArray.Create;
+		Normalizers.Add(ReplaceNormalizer('\A[\x00-\x20]+|[\x00-\x20]+\z', True, ''));
+		Normalizers.Add(ReplaceNormalizer('[ \t\r\n]+', True, ' '));
+		for i := Ord('A') to Ord('Z') do
+			Normalizers.Add(ReplaceNormalizer(Char(i), False, Char(i + 32)));
+		Norm := TJSONObject.Create;
+		Norm.AddPair('type', 'Sequence');
+		Norm.AddPair('normalizers', Normalizers);
+
+		PreTokenizers := TJSONArray.Create;
+		Obj := TJSONObject.Create;
+		Obj.AddPair('type', 'Split');
+		Obj.AddPair('pattern', TJSONObject.Create(TJSONPair.Create('Regex', HF_SPLIT_REGEX)));
+		Obj.AddPair('behavior', 'Isolated');
+		Obj.AddPair('invert', TJSONBool.Create(False));
+		PreTokenizers.Add(Obj);
+		Obj := TJSONObject.Create;
+		Obj.AddPair('type', 'ByteLevel');
+		Obj.AddPair('add_prefix_space', TJSONBool.Create(False));
+		Obj.AddPair('trim_offsets', TJSONBool.Create(False));
+		Obj.AddPair('use_regex', TJSONBool.Create(False));
+		PreTokenizers.Add(Obj);
+		Pre := TJSONObject.Create;
+		Pre.AddPair('type', 'Sequence');
+		Pre.AddPair('pretokenizers', PreTokenizers);
+
+		Dec := TJSONObject.Create;
+		Dec.AddPair('type', 'ByteLevel');
+		Dec.AddPair('add_prefix_space', TJSONBool.Create(False));
+		Dec.AddPair('trim_offsets', TJSONBool.Create(False));
+		Dec.AddPair('use_regex', TJSONBool.Create(False));
+
+		Root.AddPair('version', '1.0');
+		Root.AddPair('truncation', TJSONNull.Create);
+		Root.AddPair('padding', TJSONNull.Create);
+		Root.AddPair('added_tokens', Added);
+		Root.AddPair('normalizer', Norm);
+		Root.AddPair('pre_tokenizer', Pre);
+		Root.AddPair('post_processor', TJSONNull.Create); // training adds no BOS; EOS ends each sequence
+		Root.AddPair('decoder', Dec);
+		Root.AddPair('model', Model);
+		Save('tokenizer.json', Root);
+
+		Save('vocab.json', VocabCopy);
+		MergeLines.WriteBOM := False;
+		MergeLines.SaveToFile(TPath.Combine(OutputDir, 'merges.txt'), Utf8);
+
+		Map.AddPair('pad_token', TSpecialTokens.TokenNames[stPAD]);
+		Map.AddPair('unk_token', TSpecialTokens.TokenNames[stUNK]);
+		Map.AddPair('bos_token', TSpecialTokens.TokenNames[stBOS]);
+		Map.AddPair('eos_token', TSpecialTokens.TokenNames[stEOS]);
+		Save('special_tokens_map.json', Map);
+
+		Cfg.AddPair('tokenizer_class', 'PreTrainedTokenizerFast');
+		Cfg.AddPair('model_max_length', TJSONNumber.Create(ModelMaxLength));
+		Cfg.AddPair('pad_token', TSpecialTokens.TokenNames[stPAD]);
+		Cfg.AddPair('unk_token', TSpecialTokens.TokenNames[stUNK]);
+		Cfg.AddPair('bos_token', TSpecialTokens.TokenNames[stBOS]);
+		Cfg.AddPair('eos_token', TSpecialTokens.TokenNames[stEOS]);
+		Cfg.AddPair('add_bos_token', TJSONBool.Create(False));
+		Cfg.AddPair('add_eos_token', TJSONBool.Create(False));
+		Cfg.AddPair('clean_up_tokenization_spaces', TJSONBool.Create(False));
+		// Dolphin never maps text to special ids: a literal "<EOS>" in the input is ordinary text
+		Cfg.AddPair('split_special_tokens', TJSONBool.Create(True));
+		Save('tokenizer_config.json', Cfg);
+	finally
+		Root.Free; // owns Model, Vocab, merges, normalizer, pre-tokenizer, decoder
+		VocabCopy.Free;
+		Cfg.Free;
+		Map.Free;
+		MergeLines.Free;
+		Seen.Free;
+		Utf8.Free;
 	end;
 end;
 

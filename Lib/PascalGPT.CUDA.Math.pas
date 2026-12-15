@@ -3008,12 +3008,13 @@ begin
 	BlockDim := 256;
 	GridDimX := (N + BlockDim - 1) div BlockDim;
 
+	// F12: ElemAddInplaceKernel is (target, other, n) over n elements; passing (H, W) made it add
+	// only the first H elements.
 	Params[0] := @d_A.d_Ptr;
 	Params[1] := @d_B.d_Ptr;
-	Params[2] := @H;
-	Params[3] := @W;
+	Params[2] := @N;
 
-	TCUDAContext.LaunchKernel1D(TCUDAKernelManager.ElemAddInplace_Kernel, GridDimX, BlockDim, Params);
+	TCUDAContext.LaunchKernel1D(TCUDAKernelManager.ElemAddInplace_Kernel, GridDimX, BlockDim, Slice(Params, 3));
 	Result := True;
 end;
 
@@ -3384,12 +3385,13 @@ begin
 	BlockDim := 256;
 	GridDimX := (N + BlockDim - 1) div BlockDim;
 
+	// F12 (kernel audit): ElemMulInplaceKernel is (A, B, n) over n elements; passing (H, W) made it
+	// multiply only the first H elements.
 	Params[0] := @d_A.d_Ptr;
 	Params[1] := @d_B.d_Ptr;
-	Params[2] := @H;
-	Params[3] := @W;
+	Params[2] := @N;
 
-	TCUDAContext.LaunchKernel1D(TCUDAKernelManager.ElemMulInplace_Kernel, GridDimX, BlockDim, Params);
+	TCUDAContext.LaunchKernel1D(TCUDAKernelManager.ElemMulInplace_Kernel, GridDimX, BlockDim, Slice(Params, 3));
 	Result := True;
 end;
 

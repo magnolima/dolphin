@@ -147,6 +147,9 @@ type
 		// Working buffer management for per-head loop
 		procedure EnsureWorkBuffers(SeqLen: Integer);
 	public
+		// F1: copy the trained FP64 master weights into the FP16 storage (export/checkpoint).
+		// Does NOT invalidate the FP64 cache, so training precision is kept.
+		procedure SyncFP16FromMaster;
 		constructor Create(const AConfig: TAttentionConfig);
 		destructor Destroy; override;
 
@@ -741,9 +744,8 @@ function TPascalGPTAttention.RunForwardPass(const Input: TDoubleMatrix): TDouble
 var
 	AttentionWeights: TDoubleMatrix;
 begin
+	// AttentionWeights belongs to FForwardCache (Backward reads it): do not free it here
 	Result := ForwardWithDetails(Input, AttentionWeights);
-	if Assigned(AttentionWeights) then
-		AttentionWeights.Free;
 end;
 
 function TPascalGPTAttention.ForwardWithDetails(const Input: TDoubleMatrix; out AttentionWeights: TDoubleMatrix;
@@ -1835,15 +1837,8 @@ begin
 		FValueGradients.AddInplace(GradMat);
 		GradMat.Free;
 
-		// Output weights gradient - apply persistent GPT-2 residual scaling
-		// See BackwardWithDetails for detailed explanation.
+		// Output weights gradient. F22: no 1/sqrt(2*NumLayers) on dWo (GPT-2 scales the residual projections' init, not their gradient; see F19)
 		GradMat := TCUDAMath.GPUTensorToMatrix(TGPUTensor(d_WOGrad));
-
-		if FConfig.NumLayers > 1 then
-		begin
-			var ResidualGradScale := 1.0 / Sqrt(2.0 * FConfig.NumLayers);
-			GradMat.ScaleInPlace(ResidualGradScale);
-		end;
 
 		if not Assigned(FOutputGradients) then
 			FOutputGradients := TDoubleMatrix.Create(GradMat.Width, GradMat.Height, 0);
@@ -2043,17 +2038,8 @@ begin
 		ConcatOut := FForwardCache.ConcatOut;
 
 		// dWo = ConcatOut^T * dY
-		//
-		// CRITICAL: Apply persistent GPT-2 residual scaling to OutputWeights gradient.
-		// OutputWeights projects to the residual stream, which accumulates gradients
-		// across all NumLayers transformer blocks. Same scaling as FeedForward.W2.
+		// F22: no 1/sqrt(2*NumLayers) on dWo (GPT-2 scales the residual projections' init, not their gradient; see F19)
 		dWo := TCUDAMath.MatMul(ConcatOut, GO, True);
-
-		if FConfig.NumLayers > 1 then
-		begin
-			var ResidualGradScale := 1.0 / Sqrt(2.0 * FConfig.NumLayers);
-			dWo.ScaleInPlace(ResidualGradScale);
-		end;
 
 		// dConcatOut = dY * Wo^T
 		var
@@ -2741,6 +2727,16 @@ end;
 { ===============================================================================
 	Weight Cache Management for Adam Optimizer
 	=============================================================================== }
+
+procedure TPascalGPTAttention.SyncFP16FromMaster;
+begin
+	if (not Assigned(FWQ64)) or FWeights64Dirty then
+		Exit;
+	FQueryWeights.FromDoubleMatrix(FWQ64);
+	FKeyWeights.FromDoubleMatrix(FWK64);
+	FValueWeights.FromDoubleMatrix(FWV64);
+	FOutputWeights.FromDoubleMatrix(FWO64);
+end;
 
 procedure TPascalGPTAttention.InvalidateDoubleWeights;
 begin

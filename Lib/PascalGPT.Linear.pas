@@ -84,6 +84,11 @@ type
 		function BackwardGPUDevice(var d_GradOutput: TDeviceMatrix; out d_GradInput: TDeviceMatrix): Boolean;
 		procedure UpdateWeights(LearningRate: Double);
 		procedure SyncFromDoubleWeights;
+		// F1: copy the trained FP64 master weights into the FP16 storage (export/checkpoint).
+		// Does NOT invalidate the FP64 cache, so training precision is kept.
+		procedure SyncFP16FromMaster;
+		// FP64 master weights (what training updates and the forward pass uses)
+		function GetMasterWeights: TDoubleMatrix;
 		procedure ClearCache;
 		procedure ShowStatistics;
 		function GetTrainableTensors: TArray<TTrainableTensor>;
@@ -207,6 +212,18 @@ begin
 		FWeights.FromDoubleMatrix(FW64);
 		InvalidateDoubleWeights;
 	end;
+end;
+
+function TLinearLayer.GetMasterWeights: TDoubleMatrix;
+begin
+	EnsureDoubleWeights;
+	Result := FW64;
+end;
+
+procedure TLinearLayer.SyncFP16FromMaster;
+begin
+	if Assigned(FW64) and not FWeights64Dirty then
+		FWeights.FromDoubleMatrix(FW64);
 end;
 
 function TLinearLayer.GetTrainableTensors: TArray<TTrainableTensor>;

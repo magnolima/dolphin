@@ -29,7 +29,7 @@ Logserver - this UI can be found in the logserver folder
 - **True Batch Training** — Efficient batch processing with gradient accumulation
 - **Micro Batching** — Memory-efficient training with configurable batch subdivision
 - **GPU Auto Batch Size** — Automatic batch size optimization based on available VRAM
-- **LLM-driven Hyperparameter Tuning (Optional)** — At epoch end, an external LLM can propose hyperparameter updates (for example `LearningRate`, `GradientClipNorm`, `Dropout`, `WeightDecay`, and micro-batch settings). Requires `LLMTUNNING` and optional `MakerAi` integration.
+- **LLM-driven Hyperparameter Tuning (Optional)** — At epoch end, an external LLM can propose hyperparameter updates (for example `LearningRate`, `GradientClipNorm`, `Dropout`, `WeightDecay`, and micro-batch settings). Requires `LLMTUNNING` and optional `MakerAi` integration. This is a library hook (`OnLLMOptimize`); the trainer demo no longer wires it up.
 - **Sequence Modes**:
   - **Packed (Stream)** — Concatenates sequences for maximum throughput
   - **Chunk** — Splits long sequences with configurable stride for overlap

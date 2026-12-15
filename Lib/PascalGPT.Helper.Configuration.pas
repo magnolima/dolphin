@@ -179,7 +179,7 @@ begin
 		TrainingConfig.LearningRate := TrainObj.GetValue<Double>('LearningRate', 1E-3);
 		TrainingConfig.WeightDecay := TrainObj.GetValue<Double>('WeightDecay', 0.0);
 		TrainingConfig.GradientClipNorm := TrainObj.GetValue<Double>('GradientClipNorm', 1.0);
-		TrainingConfig.SaveEveryNSteps := TrainObj.GetValue<Integer>('SaveEveryNSteps', MaxInt);
+		TrainingConfig.SaveEveryNSteps := TrainObj.GetValue<Integer>('SaveEveryNSteps', 0); // S9: 0 = auto
 		TrainingConfig.LogEveryNSteps := TrainObj.GetValue<Integer>('LogEveryNSteps', 10);
 		TrainingConfig.ValidationSplit := TrainObj.GetValue<Double>('ValidationSplit', 0.1);
 		TrainingConfig.UseGPUTraining := TrainObj.GetValue<boolean>('UseGPUTraining', False);
@@ -432,10 +432,11 @@ begin
 			TransObj := JSONRoot.GetValue<TJSONObject>('Transformer');
 			if TransObj <> nil then
 			begin
-				TransformerConfig.EmbedDim := TransObj.GetValue<Integer>('EmbedDim', 128);
+				// S7: missing dimensions follow the Embeddings section (the model is built from those)
+				TransformerConfig.EmbedDim := TransObj.GetValue<Integer>('EmbedDim', EmbeddingConfig.EmbedDim);
 				TransformerConfig.NumHeads := TransObj.GetValue<Integer>('NumHeads', 4);
 				TransformerConfig.HiddenDim := TransObj.GetValue<Integer>('HiddenDim', 128);
-				TransformerConfig.MaxSeqLength := TransObj.GetValue<Integer>('MaxSeqLength', 32);
+				TransformerConfig.MaxSeqLength := TransObj.GetValue<Integer>('MaxSeqLength', EmbeddingConfig.MaxSeqLength);
 				TransformerConfig.NumLayers := TransObj.GetValue<Integer>('NumLayers', 4);
 				TransformerConfig.UseRoPE := TransObj.GetValue<boolean>('UseRoPE', False);
 				TransformerConfig.UseAbsolutePositionalEncoding :=
@@ -455,6 +456,9 @@ begin
 			// This avoids silent divergence between Embeddings and Transformer masks.
 			if EmbeddingConfig.MaxSeqLength > 0 then
 				TransformerConfig.MaxSeqLength := EmbeddingConfig.MaxSeqLength;
+			// The embedding layer adds the sinusoidal positions and the export reads EmbeddingConfig, so its
+			// flag decides (RoPE excludes it, above); the Transformer copy only mirrors it.
+			TransformerConfig.UseAbsolutePositionalEncoding := EmbeddingConfig.UseAbsolutePositionalEncoding;
 
 			// Training section
 			TrainObj := JSONRoot.GetValue<TJSONObject>('Training');
@@ -760,12 +764,14 @@ end;
 procedure SaveConfigJSONSaveTensors(const SafeTensorsFileName: string; const EmbeddingConfig: TEmbeddingConfig;
 	 const TransformerConfig: TTransformerConfig);
 const
-	// PascalGPT.Types.pas: TSpecialToken = (stPAD=0, stUNK=1, stBOS=2, stEOS=3)
-	PAD_ID = 0;
-	UNK_ID = 1;
-	BOS_ID = 2;
-	EOS_ID = 3;
+	// F26: PascalGPT.Types.pas has TSpecialToken = (stPAD = 256, stUNK = 257, stBOS = 258, stEOS = 259)
+	// after the 256 byte tokens; this used to write 0..3, i.e. raw bytes \x00..\x03.
+	PAD_ID = Ord(stPAD);
+	UNK_ID = Ord(stUNK);
+	BOS_ID = Ord(stBOS);
+	EOS_ID = Ord(stEOS);
 var
+	AutoMap: TJSONObject;
 	OutDir, FileName: string;
 	JSONRoot: TJSONObject;
 	ArchArr: TJSONArray;
@@ -804,8 +810,8 @@ begin
 		if TransformerConfig.HiddenDim > 0 then
 			JSONRoot.AddPair('n_inner', TJSONNumber.Create(TransformerConfig.HiddenDim));
 
-		// Activation
-		JSONRoot.AddPair('activation_function', ActivationTypeToHFString(EmbeddingConfig.ActivationType));
+		// Activation: the feed-forward layers use TransformerConfig.FFActivation (not the embedding setting)
+		JSONRoot.AddPair('activation_function', ActivationTypeToHFString(TransformerConfig.FFActivation));
 
 		// Dropout fields (set to 0.0 if you don’t use dropout)
 		JSONRoot.AddPair('embd_pdrop', TJSONNumber.Create(TransformerConfig.DropoutRate));
@@ -826,6 +832,23 @@ begin
 		JSONRoot.AddPair('pascalgpt_use_prenorm', TJSONBool.Create(TransformerConfig.UsePreNorm));
 		JSONRoot.AddPair('pascalgpt_use_causal_mask', TJSONBool.Create(TransformerConfig.UseCausalMask));
 		JSONRoot.AddPair('use_bias', TJSONBool.Create(TransformerConfig.UseBias));
+
+		// Positional encoding: needed to reproduce the forward pass from the exported weights.
+		// APE is the fixed sinusoidal table added to token embeddings; RoPE rotates interleaved
+		// (2i, 2i+1) pairs of each Q/K head with inv_freq = rope_theta^(-2i/head_dim).
+		JSONRoot.AddPair('pascalgpt_use_rope', TJSONBool.Create(TransformerConfig.UseRoPE));
+		JSONRoot.AddPair('pascalgpt_rope_layout', 'interleaved');
+		JSONRoot.AddPair('rope_theta', TJSONNumber.Create(10000.0));
+		JSONRoot.AddPair('pascalgpt_use_absolute_pe', TJSONBool.Create(EmbeddingConfig.UseAbsolutePositionalEncoding));
+
+		// Phase 3: Hugging Face loading (AutoModelForCausalLM.from_pretrained(dir, trust_remote_code=True)).
+		// The trainer copies configuration_pascalgpt.py / modeling_pascalgpt.py next to this file.
+		JSONRoot.AddPair('tie_word_embeddings', TJSONBool.Create(False)); // lm_head is its own tensor
+		JSONRoot.AddPair('torch_dtype', 'float32');
+		AutoMap := TJSONObject.Create;
+		AutoMap.AddPair('AutoConfig', 'configuration_pascalgpt.PascalGPTConfig');
+		AutoMap.AddPair('AutoModelForCausalLM', 'modeling_pascalgpt.PascalGPTForCausalLM');
+		JSONRoot.AddPair('auto_map', AutoMap);
 
 		TFile.WriteAllText(FileName, JSONRoot.ToJSON);
 	finally

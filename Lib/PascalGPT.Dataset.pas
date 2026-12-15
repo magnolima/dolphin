@@ -34,7 +34,8 @@ uses
 	System.Math,
 	System.Diagnostics,
 	PascalGPT.Types,
-	PascalGPT.Storage;
+	PascalGPT.Storage,
+	PascalGPT.BPETokenizer;
 
 type
 	// Raised when a .csv file does not meet the required spec (must have a 'text' column)
@@ -84,7 +85,8 @@ type
 	private
 		FExamples: TList<TTrainingExample>;
 		FHSUniqueWords: THashSet<string>;
-		FWordFrequencies: TDictionary<string, Integer>; // For BPE analysis
+		FWordFrequencies: TDictionary<string, Integer>; // BPE input: pre-token -> frequency (S20, see CountPreTokens)
+		FPreTokenRegex: TRegEx; // the BPE encoder's pre-tokenizer (GPT2_REGEX_PATTERN)
 		FConfig: TDatasetConfig;
 		FFileName: string;
 		FDatasetName: string; // default based on FFileName;
@@ -103,6 +105,7 @@ type
 		procedure ProcessLine(const Line: string; LineNumber: Integer);
 		// procedure UpdateWordCounts(const Words: TArray<string>);
 		procedure UpdateWordCountsAndPersist(const Words: TArray<string>);
+		procedure CountPreTokens(const Text: string);
 		procedure AddToLog(const AText: string; Display: Boolean = true);
 		function GetExampleCount: Integer;
 		function ShouldIncludeWord(const Word: string): Boolean;
@@ -144,13 +147,13 @@ type
 		function HasSufficientData: Boolean;
 
 		// BPE preparation methods
-		function GetWordFrequency(const Word: string): Integer;
+		function GetWordFrequency(const Word: string): Integer; // pre-token frequency (BPE input), e.g. ' the'
 
 		// Properties for integration
 		property FullLog: boolean read FFullLogLevel;
 		property Examples: TList<TTrainingExample> read FExamples;
 		property UniqueWords: Integer read FUniqueWords;
-		property WordFrequencies: TDictionary<string, Integer> read FWordFrequencies;
+		property WordFrequencies: TDictionary<string, Integer> read FWordFrequencies; // BPE pre-tokens, not \w+ words
 		property Config: TDatasetConfig read FConfig write FConfig;
 		property ExampleCount: Integer read GetExampleCount;
 		property TotalWords: Integer read FTotalWords;
@@ -269,6 +272,7 @@ begin
 	FExamples := TList<TTrainingExample>.Create;
 
 	FWordFrequencies := TDictionary<string, Integer>.Create;
+	FPreTokenRegex := TRegEx.Create(GPT2_REGEX_PATTERN, [roCompiled, roSingleLine]); // same options as TBPEProcessor
 	FPendingWordBatch := TDictionary<string, Integer>.Create;
 	FTotalWords := 0;
 	FFileName := '';
@@ -339,6 +343,51 @@ var
   CSVHeaders: TArray<string>;
   CSVFields: TArray<string>;
   TextColIdx, i: Integer;
+  Delim: Char; // CSV only
+
+  // S11: a quoted CSV field may span lines; a record ends where its quotes are balanced
+  // ("" inside a field counts twice, so the parity of '"' tells whether a quote is open).
+  function QuoteOpen(const S: string): Boolean;
+  var
+    C: Char;
+    N: Integer;
+  begin
+    N := 0;
+    for C in S do
+      if C = '"' then
+        Inc(N);
+    Result := Odd(N);
+  end;
+
+  function ReadRecord: string;
+  begin
+    Result := Reader.ReadLine;
+    if IsCsv then
+      while QuoteOpen(Result) and not Reader.EndOfStream do
+        Result := Result + #10 + Reader.ReadLine;
+  end;
+
+  // Delimiter: tab for .tsv; for .csv the most frequent of , ; tab in the header row
+  function DetectDelimiter(const Header: string): Char;
+  var
+    C: Char;
+    Best, N: Integer;
+  begin
+    if SameText(TPath.GetExtension(FileName), '.tsv') then
+      Exit(#9);
+    Result := FConfig.CSVDelimiter;
+    Best := 0;
+    for C in [',', ';', #9] do
+    begin
+      N := Header.CountChar(C);
+      if N > Best then
+      begin
+        Best := N;
+        Result := C;
+      end;
+    end;
+  end;
+
 begin
   if not TFile.Exists(FileName) then
     raise EFileNotFoundException.CreateFmt('Dataset file not found: %s', [FileName]);
@@ -382,6 +431,7 @@ begin
   LineNumber := 0;
 
   IsCsv := IsCSVFile(FileName);
+  Delim := FConfig.CSVDelimiter;
   TextColIdx := -1;
 
   // Estimate total lines for progress reporting
@@ -401,7 +451,8 @@ begin
         raise ECSVFormatError.Create('CSV file has no header row');
 
       Line := Reader.ReadLine;
-      CSVHeaders := ParseCSVRow(Line, FConfig.CSVDelimiter);
+      Delim := DetectDelimiter(Line);
+      CSVHeaders := ParseCSVRow(Line, Delim);
 
       // Locate the configured text column (case-insensitive)
       for i := 0 to High(CSVHeaders) do
@@ -417,13 +468,14 @@ begin
           'Found columns: [%s]',
 					[ExtractFileName(FileName), FConfig.CSVTextColumn, String.Join(', ', CSVHeaders)]);
 
-      AddToLog(Format(' - CSV mode: reading column %d ("%s")', [TextColIdx, CSVHeaders[TextColIdx]]));
+      AddToLog(Format(' - CSV mode: reading column %d ("%s"), delimiter %s', [TextColIdx, CSVHeaders[TextColIdx],
+        System.StrUtils.IfThen(Delim = #9, 'TAB', '"' + Delim + '"')]));
     end;
     // ------------------------------------------
 
     while not Reader.EndOfStream do
     begin
-      Line := Reader.ReadLine;
+      Line := ReadRecord;
       Inc(LineNumber);
 
       if Line = '' then
@@ -439,7 +491,7 @@ begin
       // For CSV: extract only the text column value
       if IsCsv then
       begin
-        CSVFields := ParseCSVRow(Line, FConfig.CSVDelimiter);
+        CSVFields := ParseCSVRow(Line, Delim);
         // Silently skip malformed rows that are too short
         if TextColIdx >= Length(CSVFields) then
           Continue;
@@ -648,7 +700,10 @@ begin
 	// Extract and count words (skip persistence when loading from cache)
 	Words := ExtractWordsFromText(CleanedText);
 	if not FSkipWordFrequency then
-		UpdateWordCountsAndPersist(Words);
+	begin
+		UpdateWordCountsAndPersist(Words); // word statistics (words DB, TotalWords)
+		CountPreTokens(CleanedText); // BPE training input
+	end;
 end;
 
 function TPascalGPTDataset.DetectExampleType(const Line: string): TExampleType;
@@ -742,16 +797,26 @@ begin
 			FPendingWordBatch.Add(Word, 1);
 		end;
 		Inc(FTotalWords); // Manter o contador total
-
-		// Track frequency for in-memory BPE analysis
-		if FWordFrequencies.TryGetValue(Word, CurrentFreq) then
-			FWordFrequencies[Word] := CurrentFreq + 1
-		else
-			FWordFrequencies.Add(Word, 1);
 	end;
 
 	if (FConfig.WordFrequencyBatchSize > 0) and (FPendingWordBatch.Count >= FConfig.WordFrequencyBatchSize) then
 		FlushPendingWordBatch;
+end;
+
+// S20: the BPE merges are learned from the same pre-tokens that TBPEProcessor.Encode later splits
+// the text into (GPT-2 pattern: ' word', ' 123', ' ...', whitespace runs), case preserved. Learning
+// them from the \w+ words of ExtractWordsFromText (lowercased when EnableCaseInsensitive) meant no
+// merge ever covered a space, punctuation or an uppercase word the way the encoder sees it.
+procedure TPascalGPTDataset.CountPreTokens(const Text: string);
+var
+	Match: TMatch;
+	Freq: Integer;
+begin
+	for Match in FPreTokenRegex.Matches(Text) do
+		if FWordFrequencies.TryGetValue(Match.Value, Freq) then
+			FWordFrequencies[Match.Value] := Freq + 1
+		else
+			FWordFrequencies.Add(Match.Value, 1);
 end;
 
 procedure TPascalGPTDataset.FlushPendingWordBatch;

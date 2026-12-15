@@ -140,7 +140,7 @@ begin
 	FLastGradNorm := 0.0;
 	
 	FModel.SetBatchIsolationEnabled(FConfig.IsolateBatchAttention);
-	FModel.InitializeOptimizer(FCurrentLR, DefaultSettings.WeightDecay, DefaultSettings.WeightDecay > 0);
+	FModel.InitializeOptimizer(FCurrentLR, DefaultSettings.WeightDecay, FConfig.UseGPUTraining);
 
 	FTrainingLogger := nil;
 	FStepStopwatch := TStopwatch.Create;

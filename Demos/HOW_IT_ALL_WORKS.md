@@ -200,7 +200,7 @@ How PascalGPT does it:
   - optional GPU path
 
 **LLM-driven Hyperparameter Tuning (Optional):**
-At epoch end, an external LLM can propose hyperparameter updates (for example LearningRate, GradientClipNorm, Dropout, WeightDecay, and micro-batch settings). Requires `LLMTUNNING` and optional MakerAi integration.
+At epoch end, an external LLM can propose hyperparameter updates (for example LearningRate, GradientClipNorm, Dropout, WeightDecay, and micro-batch settings). Requires `LLMTUNNING` and optional MakerAi integration. Library hook only (`OnLLMOptimize`): the trainer demo no longer wires it up.
 
 Output:
 - Updated model parameters and training metrics.

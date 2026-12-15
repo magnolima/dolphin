@@ -156,6 +156,10 @@ type
 		function PrepareForTransformer(const TokenIds: TArray<Integer>; MaxSeqLength: Integer): TDoubleMatrix;
 		procedure WarmupEmbeddings(NumSamples: Integer = 1000); // Pre-compute for performance
 		function GetTrainableTensors: TArray<TTrainableTensor>;
+		// F1: copy the trained FP64 master (FWeightsDouble) into FP16 storage before export
+		procedure SyncFP16FromMaster;
+		// FP64 master if training created one, else nil (then FWeights is authoritative)
+		property MasterWeights: TDoubleMatrix read FWeightsDouble;
 	end;
 
 function CosineSimilarity(const Vec1, Vec2: TDoubleMatrix): Double;
@@ -331,7 +335,10 @@ begin
 
 	// Copy embedding weights for this token
 	for i := 0 to FConfig.EmbedDim - 1 do
-		Result[0, i] := FWeights[TokenId, i]; // Implicit conversion FP16->Single->Double
+		if Assigned(FWeightsDouble) then
+			Result[0, i] := FWeightsDouble[TokenId, i] // F1b: FP64 master while training
+		else
+			Result[0, i] := FWeights[TokenId, i]; // Implicit conversion FP16->Single->Double
 
 	AddToLog(Format('Forward pass: token %d -> embedding vector', [TokenId]));
 end;
@@ -342,6 +349,25 @@ var
 begin
 	if Length(TokenIds) = 0 then
 		raise EArgumentException.Create('TokenIds array is empty');
+
+	// F1b: once the optimizer owns an FP64 master copy (FWeightsDouble), the lookup must read it;
+	// reading the FP16 storage meant the embeddings never changed during training.
+	if Assigned(FWeightsDouble) then
+	begin
+		Result := TDoubleMatrix.Create(FConfig.EmbedDim, Length(TokenIds));
+		for var t := 0 to High(TokenIds) do
+		begin
+			if (TokenIds[t] < 0) or (TokenIds[t] >= FWeightsDouble.Width) then
+			begin
+				Result.Free;
+				raise Exception.CreateFmt('RunForwardSequence: token id %d out of range (vocab %d)',
+					[TokenIds[t], FWeightsDouble.Width]);
+			end;
+			for var d := 0 to FConfig.EmbedDim - 1 do
+				Result[d, t] := FWeightsDouble[TokenIds[t], d];
+		end;
+		Exit;
+	end;
 
 	// MrMath's optimized col gather - single call, no loops
 	// FWeights is TFP16Matrix. We added SubColMtx to extract to TDoubleMatrix.
@@ -416,7 +442,14 @@ begin
 	// Apply gradients: weights = weights - learning_rate * gradients
 	// FWeights is TFP16Matrix. FGradients is TDoubleMatrix.
 	// We use AddScaled: Self := Self + Gradients * (-LearningRate)
-	FWeights.AddScaled(FGradients, -LearningRate);
+	if Assigned(FWeightsDouble) then
+	begin
+		// The FP64 master is what the forward pass reads (F1b): update it, then mirror to FP16
+		FWeightsDouble.AddScaledInPlace(FGradients, -LearningRate);
+		FWeights.FromDoubleMatrix(FWeightsDouble);
+	end
+	else
+		FWeights.AddScaled(FGradients, -LearningRate);
 
 	Inc(FUpdateCount);
 	AddToLog(Format('Weight update #%d completed with LR: %.6f', [FUpdateCount, LearningRate]));
@@ -1322,16 +1355,23 @@ begin
 	AddToLog('Embedding warmup completed');
 end;
 
+procedure TPascalGPTEmbeddings.SyncFP16FromMaster;
+begin
+	if Assigned(FWeightsDouble) then
+		FWeights.FromDoubleMatrix(FWeightsDouble);
+end;
+
 function TPascalGPTEmbeddings.GetTrainableTensors: TArray<TTrainableTensor>;
 var
 	Tensor: TTrainableTensor;
 begin
-	// Create persistent Double copy if not exists
+	// Create the persistent FP64 master on first use, seeded from FP16. Later calls must NOT
+	// re-copy from FP16: that would silently discard all training done so far.
 	if not Assigned(FWeightsDouble) then
+	begin
 		FWeightsDouble := TDoubleMatrix.Create(FConfig.VocabSize, FConfig.EmbedDim);
-
-	// Copy FP16 weights to Double (in-place, no new allocation)
-	FWeights.ToDoubleMatrixInPlace(FWeightsDouble);
+		FWeights.ToDoubleMatrixInPlace(FWeightsDouble);
+	end;
 
 	SetLength(Result, 1);
 	FillChar(Tensor, SizeOf(Tensor), 0);
