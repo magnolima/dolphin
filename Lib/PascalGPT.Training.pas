@@ -1,4 +1,4 @@
-{ ===============================================================================
+﻿{ ===============================================================================
 	Dolphin ?? PascalGPT is a Delphi-native framework for building and evaluating
 	GPT-style models.
 	It's designed for developers who want full control over tokenization, vocabulary,
@@ -334,6 +334,33 @@ begin
 	else
 		Pct := 0.01;
 	Result := Max(50, Round(NumBatches * Pct));
+end;
+
+// S16: order in which an epoch visits the N training sequences. Epoch 1 (or Shuffle = False) keeps the
+// order the caller passed in (the trainer demo shuffles once with seed 1337); every later epoch gets its
+// own permutation, seeded from the epoch number only, so a resumed epoch replays the same order. Uses a
+// local xorshift generator: the global RandSeed (dropout, init) is not touched.
+function BuildEpochOrder(N, Epoch: Integer; Shuffle: Boolean): TArray<Integer>;
+var
+	i, j, tmp: Integer;
+	State: Cardinal;
+begin
+	SetLength(Result, N);
+	for i := 0 to N - 1 do
+		Result[i] := i;
+	if (not Shuffle) or (Epoch <= 1) then
+		Exit;
+	State := Cardinal(1337 + Epoch * 7919);
+	for i := N - 1 downto 1 do
+	begin
+		State := State xor (State shl 13);
+		State := State xor (State shr 17);
+		State := State xor (State shl 5);
+		j := Integer(State mod Cardinal(i + 1));
+		tmp := Result[i];
+		Result[i] := Result[j];
+		Result[j] := tmp;
+	end;
 end;
 
 function GetEpochConfig(const TrainingConfig: TTrainingConfig; CurrentEpoch: Integer): TEpochSettings;
@@ -803,6 +830,7 @@ var
 	Epoch, BatchIdx, NumBatches, NumSamples: Integer;
 	StartIdx, CurrentBatchSize: Integer;
 	Batch: TArray<TArray<Integer>>;
+	EpochOrder: TArray<Integer>; // S16
 	Loss, EpochLoss, ValLoss, EMA, EMAGlobal: Double;
 	Metrics: TTrainingMetrics;
 	BatchesSeen: Integer;
@@ -1048,8 +1076,18 @@ begin
 
 	for Epoch := FResumeEpoch to FConfig.Epochs do
 	begin
+		// S16: the order in which this epoch visits the training sequences (identity in epoch 1)
+		EpochOrder := BuildEpochOrder(NumSamples, Epoch, FConfig.ShuffleEachEpoch);
+
 		// Get current epoch configuration
 		CurrentEpochConfig := GetEpochConfig(FConfig, Epoch);
+		// S14: LRDecayRate decays the learning rate once per epoch, counted from the epoch where the active
+		// settings start (epoch 1 without EpochSettings). It used to be applied to FCurrentLR at the end of an
+		// epoch and then overwritten here, so it never took effect. Computed from the epoch number, it is also
+		// exact after a resume.
+		if FConfig.LRDecayRate < 1.0 then
+			CurrentEpochConfig.LearningRate := Max(EPSILON, CurrentEpochConfig.LearningRate *
+				Power(FConfig.LRDecayRate, Epoch - Max(1, CurrentEpochConfig.Epoch)));
 
 		// Log epoch-specific values
 		AddToLog(TimeToStr(Now) + Format('> Epoch %d - LearningRate: %.6f WeightDecay: %.6f Dropout: %.6f',
@@ -1100,20 +1138,19 @@ begin
 			if CurrentBatchSize > FConfig.BatchSize then
 				CurrentBatchSize := FConfig.BatchSize;
 
-			// Create batch based on training objective
+			// Create batch based on training objective, in this epoch's order (S16)
+			var PairBatch: TArray<TSentencePair> := nil;
 			if FConfig.TrainingObjective = toSentenceEmbeddings then
 			begin
-				// Sentence embeddings: create pair batch
-				var PairBatch := Copy(FSentencePairs, StartIdx, CurrentBatchSize);
-				if Length(PairBatch) = 0 then
-					Break;
+				SetLength(PairBatch, CurrentBatchSize);
+				for var K := 0 to CurrentBatchSize - 1 do
+					PairBatch[K] := FSentencePairs[EpochOrder[StartIdx + K]];
 			end
 			else
 			begin
-				// Language modeling: create token batch
-				Batch := Copy(TrainData, StartIdx, CurrentBatchSize);
-				if Length(Batch) = 0 then
-					Break;
+				SetLength(Batch, CurrentBatchSize);
+				for var K := 0 to CurrentBatchSize - 1 do
+					Batch[K] := TrainData[EpochOrder[StartIdx + K]];
 			end;
 
 			Inc(BatchesSeen);
@@ -1126,7 +1163,6 @@ begin
 			var StepTokenCount: Integer := 0;
 			if FConfig.TrainingObjective = toSentenceEmbeddings then
 			begin
-				var PairBatch := Copy(FSentencePairs, StartIdx, CurrentBatchSize);
 				DidUpdateThisStep := True;
 				AccumStepThis := 1;
 				Loss := TrainStepSentenceEmbeddings(PairBatch, StepTokenCount);
@@ -1334,25 +1370,7 @@ begin
 			Break;  // Exit epoch loop
 		end;
 
-		// Apply learning rate decay if configured
-		if FConfig.LRDecayRate < 1.0 then
-		begin
-			// Calculate new learning rate with decay
-			var
-			PriorLR := FCurrentLR;
-
-			FCurrentLR := FCurrentLR * FConfig.LRDecayRate;
-
-			// Prevent learning rate from becoming too small (optional but recommended)
-			if FCurrentLR < EPSILON then
-				FCurrentLR := EPSILON;
-
-			// Update model's optimizer learning rate
-			FModel.SetLearningRate(FCurrentLR);
-
-			// Optional: Log the decay for transparency
-			AddToLog(Format(' * LR decay applied: %.6f -> %.6f', [PriorLR, FCurrentLR]));
-		end;
+		// LR decay (S14) is applied at the start of each epoch, after GetEpochConfig.
 
 		if Assigned(FCallbacks.ShouldStop) and FCallbacks.ShouldStop() then
 		begin

@@ -58,9 +58,8 @@ document.addEventListener('DOMContentLoaded', function() {
                     <label>TrainingObjective</label>
                     <div class="radio-group">
                         <label class="radio-chip"><input type="radio" name="general_objective" value="SentenceEmbeddings" checked>SentenceEmbeddings</label>
-                        <label class="radio-chip"><input type="radio" name="general_objective" value="FullMode">FullMode</label>
+                        <label class="radio-chip"><input type="radio" name="general_objective" value="FullModel">FullModel</label>
                         <label class="radio-chip"><input type="radio" name="general_objective" value="EmbeddingsOnly">EmbeddingsOnly</label>
-                        <label class="radio-chip"><input type="radio" name="general_objective" value="PretrainOnly">PretrainOnly</label>
                         <label class="radio-chip"><input type="radio" name="general_objective" value="FineTune">FineTune</label>
                     </div>
                 </div>

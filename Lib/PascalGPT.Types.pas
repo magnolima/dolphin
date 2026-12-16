@@ -1,4 +1,4 @@
-{ ===============================================================================
+﻿{ ===============================================================================
 	Dolphin 🐬 PascalGPT is a Delphi-native framework for building and evaluating
 	GPT-style models.
 	It's designed for developers who want full control over tokenization, vocabulary,
@@ -58,7 +58,6 @@ type
 		toFullModel,       // Default: complete pipeline with safetensors export
 		toTokenizerOnly,   // Stop after vocab + merges export
 		toEmbeddingsOnly,  // Stop after embeddings export (no Transformer)
-		toPretrainOnly,    // Stop after training (checkpoint, not final product)
 		toFineTune,        // Same as FullModel but starts from pretrained weights
 		toSentenceEmbeddings // Contrastive learning (SimCSE/InfoNCE)
 	);
@@ -442,6 +441,7 @@ type
 		WeightDecay: Double;  // Default Weight
 		DropoutRate: Double; // Default Dropout
 		LRDecayRate: Double; // Decay factor per epoch (e.g., 0.95 for 5% decay, 1.0 for no decay)
+		ShuffleEachEpoch: Boolean; // S16: epochs after the first visit the training sequences in a new, epoch-seeded order
 		EpochSettings: Array of TEpochSettings;
 		GradientClipNorm: Double;
 		
@@ -874,6 +874,7 @@ begin
 	Result.LogEveryNSteps := 10;
 	Result.ValidationSplit := 0.1;
 	Result.LRDecayRate := 1.0; // No decay by default
+	Result.ShuffleEachEpoch := True;
 	// Dataset chunking defaults
 	Result.SequenceMode := smTruncate; // Default to truncate mode
 	Result.ChunkLen := 256; // Will be overridden by MaxSeqLength if needed

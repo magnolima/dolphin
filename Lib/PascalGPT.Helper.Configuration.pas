@@ -1,4 +1,4 @@
-{ ===============================================================================
+﻿{ ===============================================================================
 	Dolphin 🐬 PascalGPT is a Delphi-native framework for building and evaluating
 	GPT-style models.
 	It's designed for developers who want full control over tokenization, vocabulary,
@@ -122,8 +122,6 @@ begin
 			Result := 'TokenizerOnly';
 		toEmbeddingsOnly:
 			Result := 'EmbeddingsOnly';
-		toPretrainOnly:
-			Result := 'PretrainOnly';
 		toFineTune:
 			Result := 'FineTune';
 		toSentenceEmbeddings:
@@ -142,7 +140,7 @@ begin
 	else if SameText(S, 'EmbeddingsOnly') then
 		Result := toEmbeddingsOnly
 	else if SameText(S, 'PretrainOnly') then
-		Result := toPretrainOnly
+		Result := toFullModel // S10: removed, it was the same as FullModel; old configs keep working
 	else if SameText(S, 'FineTune') then
 		Result := toFineTune
 	else if SameText(S, 'SentenceEmbeddings') then
@@ -493,6 +491,8 @@ begin
 				TrainingConfig.UseMixedPrecision := TrainObj.GetValue<boolean>('UseMixedPrecision', False);
 				TrainingConfig.LossScaling := TrainObj.GetValue<Double>('LossScaling', 1024.0);
 				TrainingConfig.GradientAccumulationSteps := TrainObj.GetValue<Integer>('GradientAccumulationSteps', 1);
+				TrainingConfig.LRDecayRate := TrainObj.GetValue<Double>('LRDecayRate', 1.0); // S14: was never read
+				TrainingConfig.ShuffleEachEpoch := TrainObj.GetValue<boolean>('ShuffleEachEpoch', True); // S16
 
 				// Early Stopping section
 				var
@@ -634,6 +634,8 @@ begin
 					TrainingConfig.LossScaling := TrainObj.GetValue<Double>('LossScaling', TrainingConfig.LossScaling);
 					TrainingConfig.GradientAccumulationSteps := TrainObj.GetValue<Integer>('GradientAccumulationSteps',
 						 TrainingConfig.GradientAccumulationSteps);
+					TrainingConfig.LRDecayRate := TrainObj.GetValue<Double>('LRDecayRate', TrainingConfig.LRDecayRate);
+					TrainingConfig.ShuffleEachEpoch := TrainObj.GetValue<boolean>('ShuffleEachEpoch', TrainingConfig.ShuffleEachEpoch);
 
 					TrainingConfig.DatasetName := TrainObj.GetValue<string>('DatasetName', TrainingConfig.DatasetName);
 					TrainingConfig.BaseModelPath := TrainObj.GetValue<string>('BaseModelPath', TrainingConfig.BaseModelPath);

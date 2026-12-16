@@ -25,7 +25,7 @@ Logserver - this UI can be found in the logserver folder
 - See [CUDA Documentation](Lib/Cuda/README.MD) for detailed kernel reference
 
 ### Training Features
-- **Training Objectives** — Control pipeline stop points or modes (TokenizerOnly, EmbeddingsOnly, SentenceEmbeddings, PretrainOnly, FullModel, FineTune)
+- **Training Objectives** — Control pipeline stop points or modes (TokenizerOnly, EmbeddingsOnly, SentenceEmbeddings, FullModel, FineTune)
 - **True Batch Training** — Efficient batch processing with gradient accumulation
 - **Micro Batching** — Memory-efficient training with configurable batch subdivision
 - **GPU Auto Batch Size** — Automatic batch size optimization based on available VRAM
@@ -213,8 +213,7 @@ Control where the training pipeline stops, enabling specialized workflows for di
 | **TokenizerOnly** | Stop after BPE tokenizer training | vocab.json, merges.txt | ❌ No |
 | **EmbeddingsOnly** | Stop after embedding training | embeddings.npy, embeddings.cached, vocab | ❌ No |
 | **SentenceEmbeddings** | Train sentence embeddings (Contrastive Loss) | safetensors, config.json, vocab | ✅ Yes |
-| **PretrainOnly** | Train model but save as checkpoint | safetensors (checkpoint) | ✅ Yes |
-| **FineTune** | Same as FullModel (starts from pretrained weights) | safetensors, config.json, vocab | ✅ Yes |
+| **FineTune** | Same as FullModel; the trainer demo loads no base weights (use `Demos/finetuner` to fine-tune a trained model) | safetensors, config.json, vocab | ✅ Yes |
 
 **Configuration:**
 
@@ -230,10 +229,9 @@ Control where the training pipeline stops, enabling specialized workflows for di
 - `TokenizerOnly` — Build vocabulary for external tools
 - `EmbeddingsOnly` — Generate raw token embeddings
 - `SentenceEmbeddings` — Train model for semantic search (Contrastive Learning). *Unlike Normal LLMs that predict the next word for generation, Sentence Embeddings compress full sentences into meaning vectors to measure similarity between them.*
-- `PretrainOnly` — Create checkpoints for continued training
 - `FullModel` — Production-ready normal LLM models with full training (predicting the next word).
 
-If not specified, defaults to `FullModel` (no breaking changes to existing configs).
+If not specified, defaults to `FullModel`. The former `PretrainOnly` did exactly the same as `FullModel` and was removed; configs that still name it run as `FullModel`. Interrupted runs continue with `-resume` (checkpoint in `model\<dataset>\cache\`).
 
 ## Getting Started
 

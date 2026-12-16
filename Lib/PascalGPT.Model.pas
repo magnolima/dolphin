@@ -1,4 +1,4 @@
-{ ===============================================================================
+﻿{ ===============================================================================
 	Dolphin 🐬 PascalGPT is a Delphi-native framework for building and evaluating
 	GPT-style models.
 	It's designed for developers who want full control over tokenization, vocabulary,
@@ -1430,8 +1430,13 @@ end;
 
 procedure TPascalGPTModel.ZeroGradients;
 begin
-	if Assigned(FOptimizer) then
-		FOptimizer.ZeroGrad(FTrainableTensors);
+	// S18: clear the gradients whether or not an optimizer exists yet. It used to call only
+	// FOptimizer.ZeroGrad, so code that ran backward before InitializeOptimizer (gradient checks,
+	// custom loops) silently accumulated gradients across calls. Backward accumulates into the CPU
+	// Grad matrices (also in GPU mode), so this is all there is to clear.
+	for var i := 0 to High(FTrainableTensors) do
+		if Assigned(FTrainableTensors[i].Grad) then
+			FTrainableTensors[i].Grad.SetValue(0.0);
 end;
 
 procedure TPascalGPTModel.ShowStatistics;
@@ -2546,178 +2551,109 @@ begin
 	Result := True;
 end;
 
+// S12: the exact inverse of SaveSafetensors. Every exported tensor is the transposed FP64 master (biases and
+// LayerNorm vectors as 1D), so it is written back into that master, in place (the optimizer and the GPU
+// cache key on the matrix address), and the FP16 copies are refreshed from the masters afterwards. The old
+// loader wrote the file into the FP16 copies only: the masters the forward pass reads kept their random
+// init, the square attention matrices were taken untransposed and the MLP matrices failed with a shape error.
 procedure TPascalGPTModel.LoadSafetensors(const FileName: string);
 var
 	Loader: TSafeTensorLoader;
-	EmbeddingLayerWeights: TFP16Matrix;
-	FinalLinearLayerWeights: TFP16Matrix;
+	Targets: TDictionary<string, TDoubleMatrix>;
+	Vectors: TDictionary<string, Boolean>; // names written as 1D tensors
+	Prefix, Missing: string;
+	i: integer;
+
+	procedure AddMatrix(const Name: string; M: TDoubleMatrix);
+	begin
+		if not Assigned(M) then
+			raise Exception.Create('LoadSafetensors: no FP64 master for ' + Name);
+		Targets.Add(Name, M);
+	end;
+
+	procedure AddVector(const Name: string; M: TDoubleMatrix);
+	begin
+		AddMatrix(Name, M);
+		Vectors.Add(Name, True);
+	end;
 
 begin
-	EmbeddingLayerWeights := FEmbeddingLayer.Weights;
-	FinalLinearLayerWeights := FFinalLinearLayer.Weights;
-
 	AddToLog('Loading weights from: ' + FileName);
+	Targets := TDictionary<string, TDoubleMatrix>.Create;
+	Vectors := TDictionary<string, Boolean>.Create;
 	Loader := TSafeTensorLoader.Create(FileName);
 	try
+		// same names and sources as SaveSafetensors / TPascalGPTTransformerBlock.RegisterTensors
+		AddMatrix('model.embed_tokens.weight', FEmbeddingLayer.MasterWeights);
+		for i := 0 to High(FTransformerBlocks) do
+		begin
+			Prefix := Format('model.layers.%d.', [i]);
+			AddMatrix(Prefix + 'self_attn.q_proj.weight', FTransformerBlocks[i].Attention.GetCachedQueryWeights);
+			AddMatrix(Prefix + 'self_attn.k_proj.weight', FTransformerBlocks[i].Attention.GetCachedKeyWeights);
+			AddMatrix(Prefix + 'self_attn.v_proj.weight', FTransformerBlocks[i].Attention.GetCachedValueWeights);
+			AddMatrix(Prefix + 'self_attn.o_proj.weight', FTransformerBlocks[i].Attention.GetCachedOutputWeights);
+			AddMatrix(Prefix + 'mlp.w1.weight', FTransformerBlocks[i].FeedForward.GetCachedWeights1);
+			AddVector(Prefix + 'mlp.w1.bias', FTransformerBlocks[i].FeedForward.Bias1);
+			AddMatrix(Prefix + 'mlp.w2.weight', FTransformerBlocks[i].FeedForward.GetCachedWeights2);
+			AddVector(Prefix + 'mlp.w2.bias', FTransformerBlocks[i].FeedForward.Bias2);
+			AddVector(Prefix + 'input_layernorm.weight', FTransformerBlocks[i].LayerNorm1.Gamma);
+			AddVector(Prefix + 'input_layernorm.bias', FTransformerBlocks[i].LayerNorm1.Beta);
+			AddVector(Prefix + 'post_attention_layernorm.weight', FTransformerBlocks[i].LayerNorm2.Gamma);
+			AddVector(Prefix + 'post_attention_layernorm.bias', FTransformerBlocks[i].LayerNorm2.Beta);
+		end;
+		AddVector('model.final_layer_norm.weight', FFinalLayerNorm.Gamma);
+		AddVector('model.final_layer_norm.bias', FFinalLayerNorm.Beta);
+		AddMatrix('model.lm_head.weight', FFinalLinearLayer.GetMasterWeights);
+		AddVector('model.lm_head.bias', FFinalLinearLayer.Bias);
+
 		Loader.OnTensorLoaded := procedure(const Name: string; const Info: TSafeTensorInfo; const Data: TBytes)
 			var
-				Parts: TArray<string>;
-				LayerIdx: integer;
-				Comp: string;
-				Mat: TDoubleMatrix;
-				MatFP16: TFP16Matrix;
-
-				function GetLayerIdx: integer;
-				begin
-					Result := StrToIntDef(Parts[2], -1);
-				end;
-
-			// Helper to load FP16 weights (Embeddings, Linear Weights)
-			// Supports loading F32 file -> FP16 memory
-				procedure LoadFP16(Target: TFP16Matrix);
-				var
-					Temp: TFP16Matrix;
-				begin
-					if Target = nil then
-						Exit;
-					Temp := TSafeTensorLoader.CastBytesToFP16Matrix(Data, Info.Shape, Info.Dtype);
-					try
-						// Simply copy memory if dimensions match, or handle assignment
-						// TFP16Matrix doesn't have Assign from another FP16Matrix easily?
-						// It has CopyFrom or just raw memory move if sizes match.
-						// Let's assume Move is safe if dimensions match.
-						if (Temp.Width <> Target.Width) or (Temp.Height <> Target.Height) then
-							raise Exception.CreateFmt('Shape mismatch for %s. File: %dx%d, Model: %dx%d',
-								 [Name, Temp.Width, Temp.Height, Target.Width, Target.Height]);
-
-						Move(Temp.GetDataPtr^, Target.GetDataPtr^, Target.Width * Target.Height * SizeOf(Word));
-					finally
-						Temp.Free;
-					end;
-				end;
-
-			// Helper to load Double weights (Biases, LayerNorms)
-				procedure LoadDouble(Target: TDoubleMatrix);
-				var
-					Temp: TDoubleMatrix;
-				begin
-					if Target = nil then
-						Exit;
-					Temp := TSafeTensorLoader.CastBytesToDoubleMatrix(Data, Info.Shape, Info.Dtype);
-					try
-						if (Temp.Width * Temp.Height) <> (Target.Width * Target.Height) then
-							raise Exception.CreateFmt('Size mismatch for %s', [Name]);
-
-						// Biases are 1D in file but 1xDim or Dimx1 in model.
-						// CastBytesToDouble returns [W=Dim, H=1].
-						// Target might be [W=Dim, H=1] or [W=1, H=Dim].
-						// Just copy elements.
-						Move(Temp.StartElement^, Target.StartElement^, Target.Width * Target.Height * SizeOf(Double));
-					finally
-						Temp.Free;
-					end;
-				end;
-
+				M, Temp: TDoubleMatrix;
+				x, y, k: integer;
 			begin
-				Parts := Name.Split(['.']);
-				if Length(Parts) < 2 then
-					Exit;
-
-				// 1. Embeddings
-				if Name = 'model.embed_tokens.weight' then
+				if not Targets.TryGetValue(Name, M) then
 				begin
-					LoadFP16(EmbeddingLayerWeights);
+					// attention projection biases are exported as zeros (the model has none)
+					if not Name.EndsWith('_proj.bias') then
+						AddToLog('  (ignored tensor ' + Name + ')');
 					Exit;
 				end;
-
-				// 2. Final Norm / Head
-				if Name = 'model.final_layer_norm.weight' then
-				begin
-					LoadDouble(FFinalLayerNorm.Gamma);
-					Exit;
-				end;
-				if Name = 'model.final_layer_norm.bias' then
-				begin
-					LoadDouble(FFinalLayerNorm.Beta);
-					Exit;
-				end;
-				if Name = 'model.lm_head.weight' then
-				begin
-					LoadFP16(FinalLinearLayerWeights);
-					Exit;
-				end;
-				if Name = 'model.lm_head.bias' then
-				begin
-					LoadDouble(FFinalLinearLayer.Bias);
-					Exit;
-				end;
-
-				// 3. Transformer Block Layers
-				if (Length(Parts) > 3) and (Parts[1] = 'layers') then
-				begin
-					LayerIdx := GetLayerIdx;
-					if (LayerIdx < 0) or (LayerIdx >= Length(FTransformerBlocks)) then
-						Exit;
-
-					Comp := Parts[3]; // self_attn, mlp, input_layernorm, post_attention_layernorm
-
-					if Comp = 'self_attn' then
+				Temp := TSafeTensorLoader.CastBytesToDoubleMatrix(Data, Info.Shape, Info.Dtype);
+				try
+					if Vectors.ContainsKey(Name) then
 					begin
-						if Length(Parts) < 6 then
-							Exit;
-						// Parts[4] = q_proj, k_proj, etc.
-						// Parts[5] = weight/bias
-						if Parts[5] = 'weight' then
-						begin
-							if Parts[4] = 'q_proj' then
-								LoadFP16(FTransformerBlocks[LayerIdx].Attention.QueryWeights)
-							else if Parts[4] = 'k_proj' then
-								LoadFP16(FTransformerBlocks[LayerIdx].Attention.KeyWeights)
-							else if Parts[4] = 'v_proj' then
-								LoadFP16(FTransformerBlocks[LayerIdx].Attention.ValueWeights)
-							else if Parts[4] = 'o_proj' then
-								LoadFP16(FTransformerBlocks[LayerIdx].Attention.OutputWeights);
-						end;
-						// We ignore 'bias' for attention!
+						// 1D: same element order as the master (1 x Dim or Dim x 1)
+						if Temp.Width * Temp.Height <> M.Width * M.Height then
+							raise Exception.CreateFmt('LoadSafetensors: %s has %d values, the model expects %d',
+								[Name, Temp.Width * Temp.Height, M.Width * M.Height]);
+						for k := 0 to M.Width * M.Height - 1 do
+							M[k mod M.Width, k div M.Width] := Temp[k mod Temp.Width, k div Temp.Width];
 					end
-					else if Comp = 'mlp' then
+					else
 					begin
-						if Length(Parts) < 6 then
-							Exit; // mlp.w1.weight
-						if Parts[5] = 'weight' then
-						begin
-							if Parts[4] = 'w1' then
-								LoadFP16(FTransformerBlocks[LayerIdx].FeedForward.Weights1)
-							else if Parts[4] = 'w2' then
-								LoadFP16(FTransformerBlocks[LayerIdx].FeedForward.Weights2);
-						end
-						else if Parts[5] = 'bias' then
-						begin
-							if Parts[4] = 'w1' then
-								LoadDouble(FTransformerBlocks[LayerIdx].FeedForward.Bias1)
-							else if Parts[4] = 'w2' then
-								LoadDouble(FTransformerBlocks[LayerIdx].FeedForward.Bias2);
-						end;
-					end
-					else if Comp = 'input_layernorm' then
-					begin
-						if Parts[4] = 'weight' then
-							LoadDouble(FTransformerBlocks[LayerIdx].LayerNorm1.Gamma)
-						else if Parts[4] = 'bias' then
-							LoadDouble(FTransformerBlocks[LayerIdx].LayerNorm1.Beta);
-					end
-					else if Comp = 'post_attention_layernorm' then
-					begin
-						if Parts[4] = 'weight' then
-							LoadDouble(FTransformerBlocks[LayerIdx].LayerNorm2.Gamma)
-						else if Parts[4] = 'bias' then
-							LoadDouble(FTransformerBlocks[LayerIdx].LayerNorm2.Beta);
+						// 2D: the file holds the transposed master
+						if (Temp.Width <> M.Height) or (Temp.Height <> M.Width) then
+							raise Exception.CreateFmt('LoadSafetensors: %s is %dx%d, the model expects %dx%d',
+								[Name, Temp.Height, Temp.Width, M.Width, M.Height]);
+						for y := 0 to M.Height - 1 do
+							for x := 0 to M.Width - 1 do
+								M[x, y] := Temp[y, x];
 					end;
+				finally
+					Temp.Free;
 				end;
-
+				Targets.Remove(Name);
 			end;
 
 		Loader.Execute;
+		if Targets.Count > 0 then
+		begin
+			Missing := '';
+			for Prefix in Targets.Keys do
+				Missing := Missing + ' ' + Prefix;
+			raise Exception.CreateFmt('LoadSafetensors: %d tensor(s) missing in %s:%s', [Targets.Count, FileName, Missing]);
+		end;
+		SyncFP16FromMaster; // FP16 copies (storage, embedding exports) follow the loaded masters
 		AddToLog('Safetensors loaded successfully.');
 
 		// Upload to GPU if configured
@@ -2729,6 +2665,8 @@ begin
 
 	finally
 		Loader.Free;
+		Vectors.Free;
+		Targets.Free;
 	end;
 end;
 

@@ -46,7 +46,7 @@ The Control Panel is a graphical interface for editing the `config.json` file us
 
 ### Main Options
 
-*   **General**: Set the `LogLevel` and `TrainingObjective` (e.g., SentenceEmbeddings, FullMode, PretrainOnly).
+*   **General**: Set the `LogLevel` and `TrainingObjective` (e.g., SentenceEmbeddings, FullModel, TokenizerOnly).
 *   **Vocabulary**: Configure `MinFrequency` for token inclusion.
 *   **Dataset**: Adjust sequence handling with `SequenceMode` (Truncate, Chunk, Packed), `ChunkLen`, and `ChunkStride`.
 *   **Embeddings**: Define `VocabSize`, `EmbedDim`, `MaxSeqLength`, and activation functions (GELU, SiLU, ReLU).

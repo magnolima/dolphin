@@ -60,7 +60,7 @@ The bodies are the existing `function Mult/MultT1/MultT2(Value): TDoubleMatrix` 
 | MrMath version | File patched | Status |
 |---|---|---|
 | Classic MrMath (`TDoubleMatrix` in `Matrix.pas`), as used today | `E:\DEVELOPER\LibDX\MrMath\Matrix.pas` (same file as `E:\DEVELOPER\FONTES\PascalGPT\lib\Matrix.pas`, 2026-12-14) | **In use**. `Demos/trainer/build_trainer.bat` compiles against it and stops if the patch is missing. |
-| New MrMath (upstream master, `TDoubleMatrix` moved to `src\DblMatrix.pas`) | none | Not used; the downloaded copy was removed. Dolphin needs the migration below first. |
+| New MrMath (upstream master, `TDoubleMatrix` moved to `src\DblMatrix.pas`) | none | Not used, and no migration planned (see below). |
 
 The patched classic `Matrix.pas` also has one more Dolphin change, in `TDoubleMatrix.SubMatrix`
 (the function that copies the sub-matrix into a `TDoubleDynArray`): the element count is computed in
@@ -89,19 +89,11 @@ Patched code:
 (with `var ElemCount: Int64;` added to the function). Neither change carries `DOLPHIN PATCH` markers
 in the file yet; search for the `Result : TDoubleMatrix); overload; virtual;` declarations and `ElemCount`.
 
-## Migrating Dolphin to the new MrMath (pending, Phase 4)
+## New upstream MrMath: not planned
 
-A trial compile against the new MrMath's `src` folder (patched as above) showed that the new MrMath is an API change,
-not just a patch target:
-
-- `TDoubleMatrix` lives in unit `DblMatrix`: about 30 Dolphin units need `DblMatrix` next to `Matrix` in `uses`.
-- `M.Sum` (whole-matrix sum) is now `M.SumAll` (6 call sites).
-- `SubRowMtx(idx)` / `SubColMtx(idx)` with an index array are now `SubRowMtxIdx` / `SubColMtxIdx` (4 sites).
-- `Add(const Value: double)` (scalar) no longer exists (1 site, `PascalGPT.Helpers.pas`).
-- The `TParallel.For` loops in `PascalGPT.Helpers.pas` helpers no longer compile (3 sites; most likely
-  they use `fSubWidth/fSubHeight`, which the new class no longer exposes to helpers).
-- The compiler stops at the first failing unit, so more differences may show up further down.
-
-Plan: do it after Phase 1, behind the parity check. Either fix the call sites, or add the old
-names to Dolphin's existing `TDoubleMatrixHelper` (Delphi allows only one active class helper per
-type), then confirm the parity check and a training run give the same numbers as before.
+Decision (2026-12-16): Dolphin stays on the patched classic MrMath above. There is no migration to the new
+upstream MrMath (where `TDoubleMatrix` moved to `src\DblMatrix.pas` and the API changed: `Sum` → `SumAll`,
+`SubRowMtx`/`SubColMtx` with index arrays renamed, no scalar `Add`, helpers can no longer reach
+`fSubWidth`/`fSubHeight`). Any further change Dolphin needs is made in the patched copy
+(`E:\DEVELOPER\LibDX\MrMath\Matrix.pas`), wrapped in `// DOLPHIN PATCH ... // END DOLPHIN PATCH`, and
+added to this file.

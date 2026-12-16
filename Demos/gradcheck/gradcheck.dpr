@@ -1,4 +1,4 @@
-program gradcheck;
+﻿program gradcheck;
 
 {
 	Phase 2: gradient check for the Dolphin training path.
@@ -196,9 +196,7 @@ function AnalyticGrads(GPU: Boolean; out G: TGrads): Double;
 var
 	Logits, dLogits: TDoubleMatrix;
 begin
-	// Model.ZeroGradients goes through the optimizer, which does not exist before a trainer creates it
-	for var T in Model.TrainableTensors do
-		T.Grad.SetValue(0);
+	Model.ZeroGradients; // S18: works before any optimizer exists (see CheckZeroGradients)
 	if GPU then
 		Logits := Model.ForwardBatchForTrainingGPU(Inputs)
 	else
@@ -925,6 +923,77 @@ begin
 	end;
 end;
 
+// S18: ZeroGradients must clear every gradient even before a trainer has created the optimizer
+procedure CheckZeroGradients;
+var
+	G: TGrads;
+	Worst: Double;
+begin
+	Log('');
+	Log('4d. TPascalGPTModel.ZeroGradients (fresh model, no optimizer)');
+	AnalyticGrads(False, G);
+	FreeGrads(G);
+	Model.ZeroGradients;
+	Worst := 0;
+	for var T in Model.TrainableTensors do
+		for var y := 0 to T.Grad.Height - 1 do
+			for var x := 0 to T.Grad.Width - 1 do
+				Worst := Max(Worst, Abs(T.Grad[x, y]));
+	Log(Format('   largest gradient left: %.2e  %s', [Worst, IfThen(Worst = 0, 'ok', 'FAIL')]));
+	if Worst <> 0 then
+		Inc(Failures);
+end;
+
+// SaveSafetensors -> LoadSafetensors into a new model must give the same network (up to float32 rounding
+// of the exported weights). This is how the runner, finetuner and embedder demos load a trained model.
+procedure CheckSaveLoad;
+var
+	FileName: string;
+	Loaded: TPascalGPTModel;
+	LA, LB: TDoubleMatrix;
+	LossA, LossB, Worst, Scale: Double;
+begin
+	Log('');
+	Log('4e. SaveSafetensors -> LoadSafetensors into a new model (float32 file)');
+	SetCPUMath;
+	FileName := TPath.Combine(TPascalGPTStorage.CacheDir, 'gradcheck_roundtrip.safetensors');
+	Model.SaveSafetensors(FileName);
+	Loaded := TPascalGPTModel.Create(TransCfg, EmbCfg, Vocab, nil);
+	try
+		Loaded.SetDropoutRate(0.0);
+		Loaded.SetBatchIsolationEnabled(True);
+		Loaded.LoadSafetensors(FileName);
+		SetCPUMath;
+		LA := Model.ForwardBatchForTraining(Inputs);
+		Model.ClearTrainingBatch;
+		LB := Loaded.ForwardBatchForTraining(Inputs);
+		Loaded.ClearTrainingBatch;
+		try
+			LossA := CrossEntropy(LA, FlatTargets, nil);
+			LossB := CrossEntropy(LB, FlatTargets, nil);
+			Worst := 0;
+			Scale := 0;
+			for var y := 0 to LA.Height - 1 do
+				for var x := 0 to LA.Width - 1 do
+				begin
+					Worst := Max(Worst, Abs(LA[x, y] - LB[x, y]));
+					Scale := Max(Scale, Abs(LA[x, y]));
+				end;
+			// float32 weights: ~1e-7 relative per weight; FP16 anywhere on the path would show ~1e-3
+			Log(Format('   loss %.9f -> %.9f; worst logit diff %.2e (largest logit %.2f)  %s',
+				[LossA, LossB, Worst, Scale, IfThen(Worst <= 1E-5 * Max(1, Scale), 'ok', 'FAIL')]));
+			if Worst > 1E-5 * Max(1, Scale) then
+				Inc(Failures);
+		finally
+			LA.Free;
+			LB.Free;
+		end;
+	finally
+		Loaded.Free;
+		TFile.Delete(FileName);
+	end;
+end;
+
 var
 	CPUGrads: TGrads;
 	CPULoss: Double;
@@ -993,6 +1062,8 @@ begin
 				if HasCUDA then
 					CheckTrainer(False, True);
 				CheckClipping;
+				CheckZeroGradients;
+				CheckSaveLoad;
 				// last: these change the weights
 				CheckOptimizer('AdamW (CPU, FP64), weight decay 0.1, 2 steps', 0.1, 0, False, False);
 				CheckOptimizer('Adam (CPU), no weight decay, clipping at 0.1, 2 steps', 0, 0.1, False, False);

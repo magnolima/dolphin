@@ -2,7 +2,7 @@
 (function () {
     'use strict';
 
-    const DEFAULT_GENERAL_NOTE = 'Objective mode can be: FullMode/EmbeddingsOnly/PretrainOnly/FineTune/SentenceEmbeddings';
+    const DEFAULT_GENERAL_NOTE = 'Objective mode can be: FullModel/TokenizerOnly/EmbeddingsOnly/FineTune/SentenceEmbeddings';
     const DEFAULT_DATASET_NOTE = 'Sequence mode can be: Packed/Chunk/Truncate';
     const DEFAULT_EPOCH_SETTINGS = [
         { Epoch: 2, LearningRate: 0.0002, Dropout: 0.15, WeightDecay: 0.01 },

@@ -246,6 +246,8 @@ Below a full `config.json` example:
     "WeightDecay": 0.01,
     "Dropout": 0.1,
     "GradientClipNorm": 1.0,
+    "LRDecayRate": 1.0,
+    "ShuffleEachEpoch": true,
     "ValidationSplit": 0.05,
     "LogEveryNSteps": 50,
     "SaveEveryNSteps": 500,
@@ -418,7 +420,10 @@ Optional integration with ChromaDB for vector embeddings storage and retrieval (
 PascalGPT uses JSON files for configuration. The demo accepts:
 
 - `-c` for the main model configuration
-- `-train` for training-specific overrides
+- `-train` for training-specific overrides (only the keys present are applied, e.g. a file with just `{"Training": {"UseGPUTraining": true}}` turns a CPU config into a GPU run)
+- `-y` to run unattended (never prompt; starts a new run unless `-resume` is given)
+- `-resume` to continue this dataset's interrupted run from `model\<dataset>\cache\checkpoint.bin`
+- `-cpu` / `-gpu` to train on the CPU or the GPU whatever `Training.UseGPUTraining` says (handy to run the same configuration both ways)
 - `-listgpu` to list all available CUDA devices and exit.
 
 You can also specify exactly which GPU device index to use for your configuration via `DefaultGPUIndex` inside the `"General"` section of `config.json`.
@@ -426,6 +431,24 @@ You can also specify exactly which GPU device index to use for your configuratio
 ---
 
 ## Training Features
+
+### Epochs: Learning-Rate Decay and Shuffling
+
+- **Shuffling.** The trainer demo shuffles the examples once (fixed seed 1337) before splitting them into training and validation sets, so the split is reproducible. Epoch 1 trains in that order. With `ShuffleEachEpoch` (default `true`) every later epoch visits the training sequences in a new order. That order depends only on the epoch number, so an interrupted run resumed with `-resume` replays exactly the batches it had not trained yet. Set it to `false` to train every epoch in the same order.
+- **Learning-rate decay.** `LRDecayRate` multiplies the learning rate once per epoch: epoch *n* uses `LearningRate × LRDecayRate^(n−1)` (`1.0` = no decay, `0.95` = 5% less per epoch). When `EpochSettings` sets a new learning rate for an epoch, the decay starts again from that value. The rate is computed from the epoch number, so it is also correct after a resume.
+
+```json
+{
+  "Training": {
+    "Epochs": 3,
+    "LearningRate": 0.001,
+    "LRDecayRate": 0.5,
+    "ShuffleEachEpoch": true
+  }
+}
+```
+
+With these values the three epochs train at 0.001, 0.0005 and 0.00025.
 
 ### Sequence Modes
 
@@ -588,7 +611,6 @@ to CPU loss if GPU loss fails for any reason.
 | **TokenizerOnly** | Build vocabulary and tokenizer only | BPE vocabulary creation | vocab.json, merges.txt | ? No |
 | **EmbeddingsOnly** | Train embeddings without Transformer | Embeddings export | embeddings.npy, embeddings.cached, vocab, merges | ? No |
 | **SentenceEmbeddings** | Train sentence embeddings | Contrastive Loss Training | safetensors, config.json, vocab, merges | ? Yes |
-| **PretrainOnly** | Train model but mark as checkpoint | Training completion | safetensors (checkpoint), config | ? Yes |
 | **FineTune** | Same as FullModel | Final model export | safetensors, config.json, vocab, merges | ? Yes |
 
 #### Configuration
@@ -646,19 +668,13 @@ Dataset Load (JSONL Pairs) ? Vocabulary ? Embeddings ? Encoder ? Contrastive Los
 > - **Use Cases:** Semantic search, document clustering, and Retrieval-Augmented Generation (RAG).
 
 
-**PretrainOnly:**
-```
-Dataset Load ? Vocabulary ? Embeddings ? Model ? Training ? Save Checkpoint ? EXIT
-```
-- Creates full model but marks output as checkpoint
-- Use case: Intermediate checkpoints for continued training or fine-tuning
-
 **FullModel / FineTune:**
 ```
 Dataset Load ? Vocabulary ? Embeddings ? Model ? Training ? Final Export ? EXIT
 ```
 - Complete pipeline with production-ready artifacts
-- `FineTune` is identical but intended for loading pretrained weights
+- `FineTune` is identical: the trainer demo loads no base weights (use `Demos/finetuner` to fine-tune a trained model)
+- The former `PretrainOnly` was the same as `FullModel` and was removed; a config that still names it runs as `FullModel`. To continue an interrupted run use `-resume`
 
 #### Configuration Examples
 
@@ -709,11 +725,11 @@ Dataset Load ? Vocabulary ? Embeddings ? Model ? Training ? Final Export ? EXIT
 }
 ```
 
-**Example 4: Pretraining for Later Fine-Tuning**
+**Example 4: Training for Later Fine-Tuning**
 ```json
 {
   "General": {
-    "TrainingObjective": "PretrainOnly"
+    "TrainingObjective": "FullModel"
   },
   "Training": {
     "Epochs": 10,

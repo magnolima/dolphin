@@ -1,4 +1,4 @@
-{ ===============================================================================
+﻿{ ===============================================================================
 	Dolphin 🐬 PascalGPT is a Delphi-native framework for building and evaluating
 	GPT-style models.
 	It's designed for developers who want full control over tokenization, vocabulary,
@@ -86,6 +86,7 @@ var
 	InterruptReceived: Boolean = False;
 	NonInteractive: Boolean = False; // -y : never wait for console input
 	ResumeFromCache: Boolean = False; // -resume : reuse cached embeddings/sequences without asking
+	ForceDevice: string = ''; // -cpu / -gpu : overrides Training.UseGPUTraining of the loaded configuration
 	ProbeSequences: TArray<TArray<Integer>>; // Phase 0 parity probe input (picked from validation data)
 	ResumeCheckpoint: Boolean = False; // S9: this run continues from model\<dataset>\cache\checkpoint.bin
 	ResumeInfo: TCheckpointInfo;
@@ -101,6 +102,7 @@ begin
 	Writeln('  -listgpu        List available CUDA GPUs and exit');
 	Writeln('  -y              Non-interactive: never prompt (new run unless -resume, no logserver)');
 	Writeln('  -resume         Continue this dataset''s interrupted run (model\<dataset>\cache\checkpoint.bin) without asking');
+	Writeln('  -cpu | -gpu     Train on the CPU / the GPU, whatever Training.UseGPUTraining says');
 	Writeln('');
 	Writeln('Example:');
 	Writeln('  PascalGPT_Demo.exe -c config.debug.json -train config.train.json dataset.txt');
@@ -112,6 +114,15 @@ begin
 	Writeln(AText);
 	if Assigned(Logger) then
 		Logger.Add(AText);
+end;
+
+// -cpu / -gpu win over Training.UseGPUTraining of whatever configuration was loaded (also on resume)
+procedure ApplyDeviceOverride;
+begin
+	if ForceDevice = '' then
+		Exit;
+	TrainingConfig.UseGPUTraining := ForceDevice = 'gpu';
+	AddToLog(Format(' - Command line -%s: UseGPUTraining = %s', [ForceDevice, BoolToStr(TrainingConfig.UseGPUTraining, True)]));
 end;
 
 // Ctrl+C interrupt handler
@@ -392,6 +403,7 @@ begin
 			// ConfigFile here already has a diferent path and name set in CreateModelPath
 			LoadConfigurations(ConfigFile, TrainConfigFile, EmbeddingConfig, TransformerConfig, TrainingConfig, VocabMinFrequency,
 				FullLogLevel);
+			ApplyDeviceOverride;
 			AddToLog('Reloaded configuration from: ' + ConfigFile);
 			// The config holds the vocabulary *target*; the cache holds the real one. Keep the cached
 			// fields, or the embeddings load with the wrong shape.
@@ -598,6 +610,7 @@ begin
 	AddToLog(Format(' >> ValidationSplit: %.2f', [TrainingConfig.ValidationSplit]));
 	AddToLog(Format(' >> VocabSize (eff.): %d', [Vocabulary.Size]));
 	AddToLog(Format(' >> LRDecayRate: %.3f', [TrainingConfig.LRDecayRate]));
+	AddToLog(' >> ShuffleEachEpoch: ' + BoolToStr(TrainingConfig.ShuffleEachEpoch, True));
 	// Build TrainData / ValData from real dataset tokens
 	AddToLog('');
 	var
@@ -1245,8 +1258,6 @@ begin
 			AddToLog('  Training Objective: Tokenizer Only');
 		TTrainingObjective.toEmbeddingsOnly:
 			AddToLog('  Training Objective: Embeddings Only');
-		TTrainingObjective.toPretrainOnly:
-			AddToLog('  Training Objective: Pretrain Only (same as Full Model)');
 		TTrainingObjective.toFineTune:
 			begin
 				AddToLog('  Training Objective: Fine Tune');
@@ -1327,6 +1338,7 @@ begin
 	CheckForCuda();
 	LoadConfigurations(ConfigFile, TrainConfigFile, EmbeddingConfig, TransformerConfig, TrainingConfig, VocabMinFrequency,
 		FullLogLevel);
+	ApplyDeviceOverride;
 	LogConfiguration;
 	if not SetupCUDA then
 		Exit;
@@ -1463,6 +1475,8 @@ begin
 			NonInteractive := True
 		else if SameText(Arg, '-resume') or SameText(Arg, '--resume') then
 			ResumeFromCache := True
+		else if SameText(Arg, '-cpu') or SameText(Arg, '-gpu') then
+			ForceDevice := LowerCase(Arg.Substring(1))
 		else if SameText(Arg, '-h') or SameText(Arg, '--help') then
 		begin
 			DisplayHelp;

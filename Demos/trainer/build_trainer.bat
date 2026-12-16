@@ -1,7 +1,7 @@
 @echo off
 rem ===========================================================================
 rem  Build the Dolphin trainer demo (Win64) with the command-line compiler.
-rem  Output: <repo>\output\pascalgpt.trainer.exe   DCUs: <repo>\output\dcu
+rem  Output: <repo>\output\pascalgpt.trainer.exe   DCUs: <repo>\output\dcu  (set OUTDIR to build elsewhere)
 rem  Usage:  build_trainer.bat [debug]
 rem ===========================================================================
 setlocal
@@ -25,7 +25,8 @@ if errorlevel 1 (
   exit /b 2
 )
 
-set "OUTDIR=%ROOT%\output"
+rem OUTDIR can be preset (e.g. a scratch folder, to build while a run uses output\pascalgpt.trainer.exe)
+if "%OUTDIR%"=="" set "OUTDIR=%ROOT%\output"
 set "DCUDIR=%OUTDIR%\dcu"
 if not exist "%DCUDIR%" mkdir "%DCUDIR%"
 
