@@ -141,4 +141,3 @@ They need:
 - the reference models in `output\models\`;
 - the probe executables, which are built from the `.dpr` files in `check\`.
 
-`Demos\PLAN_RUNNER.md` has the full history and results.

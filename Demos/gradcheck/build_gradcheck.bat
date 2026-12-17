@@ -11,17 +11,17 @@ call "%BDSBIN%\rsvars.bat"
 
 set "HERE=%~dp0"
 for %%I in ("%HERE%..\..") do set "ROOT=%%~fI"
-if "%MRMATH_DIR%"=="" set "MRMATH_DIR=E:\DEVELOPER\LibDX\MrMath"
+if "%MRMATH_DIR%"=="" set "MRMATH_DIR=%ROOT%\ThirdParty\MrMath"
 
 rem Dolphin needs MrMath's Matrix.pas with the Dolphin patch (Mult/MultT1/MultT2 overloads that
-rem write into an existing Result matrix), see Demos\MRMATH_PATCH.md. Fail early if it is missing.
+rem write into an existing Result matrix), see ThirdParty\MrMath\MRMATH_PATCH.md. Fail early if it is missing.
 if not exist "%MRMATH_DIR%\Matrix.pas" (
   echo *** MrMath not found: %MRMATH_DIR%\Matrix.pas  ^(set MRMATH_DIR^)
   exit /b 2
 )
 findstr /C:"procedure MultT1(Value : TDoubleMatrix; Result : TDoubleMatrix)" "%MRMATH_DIR%\Matrix.pas" >nul
 if errorlevel 1 (
-  echo *** %MRMATH_DIR%\Matrix.pas lacks the Dolphin patch, see Demos\MRMATH_PATCH.md
+  echo *** %MRMATH_DIR%\Matrix.pas lacks the Dolphin patch, see ThirdParty\MrMath\MRMATH_PATCH.md
   exit /b 2
 )
 

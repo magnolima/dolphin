@@ -1,4 +1,4 @@
-"""Run from the repository root after building reader_probe.dpr (see PLAN_RUNNER.md)."""
+"""Run from the repository root after building reader_probe.dpr (see Demos/runner/README.md)."""
 
 import argparse
 import hashlib

@@ -61,8 +61,13 @@ Logserver - this UI can be found in the logserver folder
 - **Optimized memory management** — Pooled allocations, buffer reuse
 
 ### Generation & Inference
-- **Advanced Generation** — Top-K, Top-P (Nucleus), and Temperature sampling
-- **Greedy decoding** — Deterministic output
+- **GPU inference runner** (`Demos/runner`) — a standalone CUDA runner, separate from the training code, with a KV cache
+- **Runs more than Dolphin models** — Hugging Face GPT-2, Qwen2 and Llama (SafeTensors F32/F16/BF16) and Qwen2 GGUF (Q8_0)
+- **Chat mode** — Qwen2.5 chat format; earlier turns stay in the cache instead of being processed again
+- **Sampling** — Greedy, Temperature, Top-K, Top-P (Nucleus) and repeat penalty, with reproducible seeds
+- **Checked against references** — logits, tokens and greedy output compared with Hugging Face `transformers`, an FP64 NumPy reference and llama.cpp
+- **Speed** — about 3,300 prompt and 310 generated tokens/s on Qwen2.5-0.5B Q8_0 (RTX 4070 Ti SUPER)
+- See [Runner documentation](Demos/runner/README.md)
 
 ### Configuration
 - **Flexible Configuration** — JSON-based configuration and CLI arguments
@@ -94,6 +99,7 @@ Logserver - this UI can be found in the logserver folder
 | **PascalGPT.Helper.Configuration.pas** | Manages **JSON configuration files** for model, training, and runtime settings. |
 | **PascalGPT.Helpers.pas** | Core utilities including matrix helpers, Softmax, **RoPE functions**, and Safetensors metadata. |
 | **PascalGPT.Instructor.pas** | Specialized training loop for **instruction tuning** datasets (like Alpaca). |
+| **PascalGPT.IO.GGUF.pas** / **PascalGPT.IO.SafeTensors.Mapped.pas** | Memory-mapped **GGUF** and **SafeTensors** readers used by the inference runner (sharded SafeTensors included). |
 | **PascalGPT.IO.SafeTensors.pas** | **Safetensors format** support for model weight import/export. |
 | **PascalGPT.Linear.pas** | **Fully Connected/Dense layer** for projections and LM Head. |
 | **PascalGPT.Model.pas** | Top-level GPT model structure managing layer orchestration and forward/backward passes. |
@@ -109,7 +115,9 @@ Logserver - this UI can be found in the logserver folder
 ## Dependencies
 
 - Required: **[MrMath](https://github.com/mikerabat/mrmath)**, a high-performance numerical library for Delphi.  
-  It provides matrix operations, linear algebra, and numerical routines similar in purpose to Python's **NumPy**, serving as the computational backbone for neural and tokenization modules.
+  It provides matrix operations, linear algebra, and numerical routines similar in purpose to Python's **NumPy**, serving as the computational backbone for neural and tokenization modules.  
+  **MrMath is included** in `ThirdParty/MrMath` (Apache License 2.0). Dolphin needs the classic MrMath with a small patch, see [MRMATH_PATCH.md](ThirdParty/MrMath/MRMATH_PATCH.md). **Do not use a current MrMath download**: upstream has changed its API and Dolphin will not compile against it. The build scripts use the included copy; in the Delphi IDE, add `ThirdParty\MrMath` to the project's search path.
+- The inference runner (`Demos/runner`) does not use MrMath.
 - Optional (only when using LLM Optimizer): **[MakerAi](https://github.com/gustavoeenriquez/MakerAi)**.
 - LLM Optimizer usage note:
   - Enable `LLMTUNNING` only if you want LLM-driven hyperparameter proposals.
@@ -235,10 +243,10 @@ If not specified, defaults to `FullModel`. The former `PretrainOnly` did exactly
 
 1. Clone the repository  
    ```bash
-   git clone https://github.com/magnolima/PascalGPT/PascalGPT.git
+   git clone https://github.com/magnolima/dolphin.git
    ```
 
-2. Open `Demos/pascalgpt.trainer.dpr` in Delphi 12+ and build the project (Release mode recommended).
+2. Open `Demos/trainer/pascalgpt.trainer.dpr` in Delphi 12+ and build the project (Release mode recommended), or run `Demos\trainer\build_trainer.bat`. Builds go to the `output\` folder, which is a local sandbox and is not part of the repository.
 
 3. Run the demo with a dataset:
    ```bash
@@ -250,12 +258,19 @@ If not specified, defaults to `FullModel`. The former `PretrainOnly` did exactly
    - `-listgpu`: Lists available CUDA GPU devices and their IDs, then exits.
    - `dataset.txt`: Path to your training corpus.
 
-You can select a specific GPU by defining `DefaultGPUIndex` inside the `"General"` section of `config.json`.
+You can select a specific GPU by defining `DefaultGPUIndex` inside the `"General"` section of `config.json`. Ready-made training settings are in `PresetTraining/`.
+
+The trainer writes the model to `model\<dataset>\`. From there:
+- `Demos/runner` — generate text with it (see [Runner documentation](Demos/runner/README.md))
+- `Demos/finetuner` — instruction-tune it; the result goes to a separate folder
+- `Demos/embedder` — produce sentence embedding vectors
+
+The finetuner and embedder read the architecture from the model's own `config.json`.
 
 ## GPU Requirements
 
 For CUDA acceleration:
-- **NVIDIA GPU** with Compute Capability 6.0+ (Pascal or newer)
+- **NVIDIA GPU** with Compute Capability 6.0+ (Pascal or newer) for training; 7.5+ (Turing or newer) for the inference runner
 - **CUDA Toolkit** installed (for PTX compilation)
 - **nvcuda.dll** available in system PATH
 

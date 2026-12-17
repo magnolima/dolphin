@@ -2,7 +2,7 @@
 Independent NumPy (float64) re-implementation of the Dolphin / PascalGPT forward pass,
 driven only by the exported files: <model>.safetensors + config.json.
 
-It mirrors what the Delphi code does (see Demos/PLAN_REVIEW.md, "Reference semantics"):
+It mirrors what the Delphi code does:
 
   x  = E[ids] (+ sinusoidal APE[pos] when pascalgpt_use_absolute_pe)
   per layer, pre-norm:   x = x + Attn(LN1(x));  x = x + FFN(LN2(x))

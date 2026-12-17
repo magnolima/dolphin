@@ -107,3 +107,4 @@ models/
 /.agent/
 /gradcheck_cache/
 /processing.jsonl
+planning/

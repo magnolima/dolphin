@@ -1,4 +1,4 @@
-"""R3 Dolphin tokenizer checks. Build tokenizer_probe.dpr first (see PLAN_RUNNER.md)."""
+"""R3 Dolphin tokenizer checks. Build tokenizer_probe.dpr first (see Demos/runner/README.md)."""
 
 import json
 import subprocess
