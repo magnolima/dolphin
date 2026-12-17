@@ -104,3 +104,6 @@ output/
 VectaLM/
 ai-chat/
 models/
+/.agent/
+/gradcheck_cache/
+/processing.jsonl
