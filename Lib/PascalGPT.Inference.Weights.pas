@@ -46,6 +46,7 @@ type
     constructor Create;
     destructor Destroy; override;
     function Names: TArray<string>;
+    function Contains(const Name: string): Boolean;
     function Tensor(const Name: string): TTensorView;
   end;
 
@@ -170,6 +171,11 @@ function TTensorStore.Names: TArray<string>;
 begin
   Result := FTensors.Keys.ToArray;
   TArray.Sort<string>(Result);
+end;
+
+function TTensorStore.Contains(const Name: string): Boolean;
+begin
+  Result := FTensors.ContainsKey(Name);
 end;
 
 function TTensorStore.Tensor(const Name: string): TTensorView;

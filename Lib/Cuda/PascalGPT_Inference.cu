@@ -1,9 +1,38 @@
 // Dolphin inference. All kernels use 128 threads per block and F32 storage.
 // Matrices are row-major. Absolute positions index the resident KV cache.
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <float.h>
 
 constexpr int threads = 128;
+
+// Normalize SafeTensors storage once when binding weights. Conv1D matrices
+// arrive as [inputs, outputs]. GPU projections read [outputs, inputs].
+extern "C" __global__ void import_weight(const void *src, float *dst, int rows,
+                                         int cols, int type, int transpose) {
+    size_t i = size_t(blockIdx.x) * threads + threadIdx.x;
+    if (i >= size_t(rows) * cols) return;
+    size_t j = transpose ? (i % cols) * rows + i / cols : i;
+    if (type == 1)
+        dst[j] = __half2float(static_cast<const __half *>(src)[i]);
+    else if (type == 2)
+        dst[j] = __uint_as_float(unsigned(static_cast<const unsigned short *>(src)[i]) << 16);
+    else if (type == 3) {
+        // GGML Q8_0: one FP16 scale followed by 32 signed bytes.
+        const auto *block = static_cast<const signed char *>(src) + (i / 32) * 34;
+        dst[j] = __half2float(*reinterpret_cast<const __half *>(block)) * block[2 + i % 32];
+    }
+    else
+        dst[j] = static_cast<const float *>(src)[i];
+}
+
+extern "C" __global__ void learned_embed(const int *ids, const float *table, float *x,
+                                         int width, int start, const float *positions) {
+    size_t row = blockIdx.x;
+    for (int col = threadIdx.x; col < width; col += threads)
+        x[row * width + col] = table[size_t(ids[row]) * width + col]
+                             + positions[(start + row) * width + col];
+}
 
 template<bool maximum = false>
 __device__ float reduce(float x) {
@@ -54,7 +83,7 @@ extern "C" __global__ void layer_norm(const float *x, float *out, const float *g
         out[base + i] = (x[base + i] - mean) * scale * gain[i] + bias[i];
 }
 
-// Activation IDs match TDolphinActivation in PascalGPT.Inference.Model.
+// Activation IDs match TActivation in PascalGPT.Inference.Model.
 __device__ float activate(float x, int kind) {
     switch (kind) {
         case 1: return 0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x*x*x)));
@@ -142,3 +171,5 @@ extern "C" __global__ void attention(const float *q, const float *keys, const fl
     if (channel < headDim)
         out[query + channel] = weighted / denom;
 }
+
+#include "PascalGPT_Qwen2.cuh"

@@ -40,6 +40,7 @@ uses
 	pascalgpt.CUDA.Math,
 	pascalgpt.Types,
 	pascalgpt.Helpers,
+	TrainerExport in '../TrainerExport.pas',
 	pascalgpt.Helper.Configuration,
 	pascalgpt.Vocabulary,
 	pascalgpt.Embeddings,
@@ -55,7 +56,6 @@ const
 
 var
 	Vocabulary: TPascalGPTVocabulary;
-	Embeddings: TPascalGPTEmbeddings;
 	Model: TPascalGPTModel;
 	Instructor: TPascalGPTInstructor;
 	InstructionData: TInstructionDataset;
@@ -116,6 +116,7 @@ begin
 	CudaAvailable := False;
 	try
 		TCUDAContext.Initialize;
+		TCUDAMath.Initialize;
 		CudaAvailable := TCUDAContext.IsCUDAAvailable;
 		if CudaAvailable then
 		begin
@@ -137,8 +138,6 @@ end;
 function LoadExistingModel: Boolean;
 var
 	WeightsPath: string;
-	EmbedCfg: TEmbeddingConfig;
-	TransCfg: TTransformerConfig;
 begin
 	Result := False;
 
@@ -162,55 +161,8 @@ begin
 		Exit;
 	end;
 
-	// Build EmbeddingConfig for loading from the .db cache produced by the trainer
-	EmbedCfg := TEmbeddingConfig.Default;
-	EmbedCfg.LoadFromCache := True;
-	EmbedCfg.LoadDictionary := True;
-	EmbedCfg.Logger := Logger;
-
-	// Build TransformerConfig from InstructionConfig (must match the base model architecture)
-	TransCfg := TTransformerConfig.Default;
-	TransCfg.EmbedDim    := InstructionConfig.EmbedDim;
-	TransCfg.MaxSeqLength := InstructionConfig.MaxSeqLength;
-	TransCfg.NumHeads    := InstructionConfig.NumHeads;
-	TransCfg.NumLayers   := InstructionConfig.NumLayers;
-	TransCfg.HiddenDim   := InstructionConfig.HiddenDim;
-	if TransCfg.HiddenDim <= 0 then
-		raise Exception.Create('InstructionConfig.HiddenDim must be explicitly set (or present as n_inner in config.json).');
-	TransCfg.FFActivation := InstructionConfig.ActivationType;
-	TransCfg.UseRoPE     := InstructionConfig.UseRoPE;
-	TransCfg.UseAbsolutePositionalEncoding := InstructionConfig.UseAbsolutePositionalEncoding;
-	TransCfg.UseBias     := InstructionConfig.UseBias;
-	TransCfg.DropoutRate := InstructionConfig.DropoutRate;
-	TransCfg.Logger      := Logger;
-
-	_AddToLog('Loading existing model from cache: ' + ModelPath);
-
-	// TPascalGPTEmbeddings loads vocabulary internally from the DB when LoadFromCache=True
-	Embeddings := TPascalGPTEmbeddings.Create(EmbedCfg);
-	if not Assigned(Embeddings.Vocabulary) then
-	begin
-		Writeln('Error: Could not load vocabulary from embedding cache.');
-		Exit;
-	end;
-	Vocabulary := Embeddings.Vocabulary;
-	_AddToLog(Format('Loaded %d tokens in vocabulary.', [Vocabulary.Size]));
-
-	// Create model (same pattern as pascalgpt.trainer.dpr)
-	Model := TPascalGPTModel.Create(TransCfg, EmbedCfg, Vocabulary, Embeddings);
-
-	// LoadSafetensors is a procedure; wrap in try/except to detect failures
-	_AddToLog('Loading weights from SafeTensors...');
-	try
-		Model.LoadSafetensors(WeightsPath);
-	except
-		on E: Exception do
-		begin
-			Writeln('Error: Failed to load model weights: ' + E.Message);
-			Exit;
-		end;
-	end;
-
+	Model := LoadTrainerExport(WeightsPath, Logger, Vocabulary);
+	InstructionConfig.MaxSeqLength := Model.Config.MaxSeqLength;
 	Result := True;
 end;
 
@@ -222,6 +174,16 @@ var
 	Callbacks: TTrainingCallbacks;
 	TrainCfg: TTrainingConfig;  // Built from InstructionConfig
 begin
+	var BaseFolder := ExcludeTrailingPathDelimiter(ExpandFileName(ModelPath));
+	if InstructionConfig.OutputSafetensors = '' then
+		InstructionConfig.OutputSafetensors := BaseFolder + '-instruct/model.safetensors';
+	ModelPath := ExtractFileDir(ExpandFileName(InstructionConfig.OutputSafetensors));
+	if SameText(ModelPath, BaseFolder) then
+		raise Exception.Create('Choose an output folder separate from the base model');
+	ForceDirectories(ModelPath);
+	TFile.Copy(TPath.Combine(BaseFolder, 'config.json'), TPath.Combine(ModelPath, 'config.json'), True);
+	if not DirectoryExists(TPath.Combine(ModelPath, 'cache')) then
+		TDirectory.Copy(TPath.Combine(BaseFolder, 'cache'), TPath.Combine(ModelPath, 'cache'));
 	_AddToLog('Preparing instruction dataset...');
 
 	InstructionData := TInstructionDataset.Create(Logger);
@@ -255,6 +217,7 @@ begin
 
 	// Build TTrainingConfig from InstructionConfig
 	TrainCfg := TTrainingConfig.Default;
+	TrainCfg.EpochSettings := nil; // use the task learning rate, decay and dropout
 	TrainCfg.LearningRate           := InstructionConfig.LearningRate;
 	TrainCfg.LRDecayRate            := InstructionConfig.LRDecayRate;
 	TrainCfg.Epochs                 := InstructionConfig.Epochs;
@@ -390,7 +353,6 @@ begin
 		begin
 			RunInstructionTuning;
 			Model.Free;
-			Embeddings.Free;
 			Vocabulary.Free;
 		end;
 
@@ -398,6 +360,9 @@ begin
 		Logger.Free;
 	except
 		on E: Exception do
+		begin
 			Writeln(E.ClassName, ': ', E.Message);
+			ExitCode := 1;
+		end;
 	end;
 end.

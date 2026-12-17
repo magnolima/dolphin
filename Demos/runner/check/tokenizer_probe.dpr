@@ -4,15 +4,20 @@ program tokenizer_probe;
 
 uses
   System.SysUtils, System.Classes, System.IOUtils, System.JSON, System.Generics.Collections,
-  PascalGPT.Inference.Tokenizer;
+  PascalGPT.Inference.Tokenizer, PascalGPT.Inference.Model;
 
 procedure Run;
 var
   Tokenizer: IInferenceTokenizer;
 begin
-  if ParamCount <> 3 then
-    raise Exception.Create('Usage: tokenizer_probe <tokenizer.json> <texts.json> <results.json>');
-  Tokenizer := TDolphinTokenizer.Create(ParamStr(1));
+  if (ParamCount = 3) and ParamStr(1).EndsWith('.gguf', True) then
+    Tokenizer := ModelClassFor(ParamStr(1)).Tokenizer(ParamStr(1))
+  else if ParamCount = 3 then
+    Tokenizer := TDolphinTokenizer.Create(ParamStr(1))
+  else if (ParamCount = 4) and (ParamStr(4) = 'gpt2') then
+    Tokenizer := TGPT2Tokenizer.Create(ParamStr(1))
+  else
+    raise Exception.Create('Usage: tokenizer_probe <tokenizer.json> <texts.json> <results.json> [gpt2]');
   var Probe := TJSONObject.ParseJSONValue(TFile.ReadAllText(ParamStr(2), TEncoding.UTF8));
   try
     if not (Probe is TJSONObject) then

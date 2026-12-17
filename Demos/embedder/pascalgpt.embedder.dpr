@@ -40,6 +40,7 @@ uses
 	pascalgpt.CUDA.Math,
 	pascalgpt.Types,
 	pascalgpt.Helpers,
+	TrainerExport in '../TrainerExport.pas',
 	pascalgpt.Helper.Configuration,
 	pascalgpt.Vocabulary,
 	pascalgpt.Embeddings,
@@ -62,7 +63,6 @@ type
 
 var
 	Vocabulary: TPascalGPTVocabulary;
-	Embeddings: TPascalGPTEmbeddings;
 	Model: TPascalGPTModel;
 	SentenceEmbedder: TPascalGPTSentenceEmbeddings;
 	EmbedderConfig: TEmbedderConfig;
@@ -191,12 +191,13 @@ begin
 	CudaAvailable := False;
 	try
 		TCUDAContext.Initialize;
+		TCUDAMath.Initialize;
 		CudaAvailable := TCUDAContext.IsCUDAAvailable;
 		if CudaAvailable then
 		begin
 			CUDADeviceInfo := TCUDAContext.GetDeviceInfo;
 			_AddToLog(Format('%s', [CUDADeviceInfo.DeviceName]));
-			_AddToLog(Format(' * GPU Compute mode active'));
+			_AddToLog(' * GPU Compute mode active');
 		end
 		else
 			_AddToLog('CUDA is not installed or not available. Using CPU.');
@@ -206,91 +207,13 @@ begin
 end;
 
 function LoadExistingModel: Boolean;
-var
-	EmbedCfg: TEmbeddingConfig;
-	TransCfg: TTransformerConfig;
 begin
-	Result := False;
-	if not FileExists(EmbedderConfig.ModelSafetensors) then
-	begin
-		Writeln(Format('Error: Base model not found at %s.', [EmbedderConfig.ModelSafetensors]));
-		Exit;
-	end;
-	if not FileExists(EmbedderConfig.VocabularyFile) then
-	begin
-		Writeln(Format('Error: Vocabulary not found at %s.', [EmbedderConfig.VocabularyFile]));
-		Exit;
-	end;
-
-	_AddToLog('Loading Vocabulary: ' + EmbedderConfig.VocabularyFile);
-	Vocabulary := TPascalGPTVocabulary.Create;
-	Vocabulary.LoadFromJSON(EmbedderConfig.VocabularyFile);
-	_AddToLog(Format('Loaded %d tokens in vocabulary.', [Vocabulary.Size]));
-
-	// Read architecture from safetensors HF-style config if available
-	var ConfigPath := ExtractFilePath(EmbedderConfig.ModelSafetensors) + 'config.json';
-	
-	// Create temporary InstructionConfig to reuse ParseSafetensorsConfig
-	var TempConfig: TInstructionConfig;
-	TempConfig.EmbedDim := 128;
-	TempConfig.HiddenDim := 512;
-	TempConfig.NumLayers := 4;
-	TempConfig.NumHeads := 4;
-	TempConfig.MaxSeqLength := EmbedderConfig.Transformer.MaxSeqLength;
-	
-	if FileExists(ConfigPath) then
-	begin
-		// Since ParseSafetensorsConfig is not public in configuration.pas, we parse manually here
-		var JText := TFile.ReadAllText(ConfigPath);
-		var JRoot := TJSONObject.ParseJSONValue(JText) as TJSONObject;
-		if Assigned(JRoot) then
-		begin
-			TempConfig.EmbedDim    := JRoot.GetValue<Integer>('n_embd', TempConfig.EmbedDim);
-			TempConfig.HiddenDim   := JRoot.GetValue<Integer>('n_inner', TempConfig.HiddenDim);
-			TempConfig.NumLayers   := JRoot.GetValue<Integer>('n_layer', TempConfig.NumLayers);
-			TempConfig.NumHeads    := JRoot.GetValue<Integer>('n_head', TempConfig.NumHeads);
-			// MaxSeqLength is already taken from embedder.json
-			JRoot.Free;
-		end;
-	end
-	else
-		Writeln('Warning: config.json not found next to safetensors. Using default architecture.');
-
-	EmbedCfg := TEmbeddingConfig.Default;
-	EmbedCfg.LoadFromCache := False;
-	EmbedCfg.EmbedDim := TempConfig.EmbedDim;
-	EmbedCfg.VocabSize := Vocabulary.Size;
-	EmbedCfg.MaxSeqLength := EmbedderConfig.Transformer.MaxSeqLength;
-	EmbedCfg.Logger := Logger;
-
-	TransCfg := TTransformerConfig.Default;
-	TransCfg.EmbedDim    := TempConfig.EmbedDim;
-	TransCfg.MaxSeqLength := EmbedderConfig.Transformer.MaxSeqLength;
-	TransCfg.NumHeads    := TempConfig.NumHeads;
-	TransCfg.NumLayers   := TempConfig.NumLayers;
-	TransCfg.HiddenDim   := TempConfig.HiddenDim;
-	TransCfg.UseRoPE     := EmbedderConfig.Transformer.UseRoPE;
-	TransCfg.UseAbsolutePositionalEncoding := EmbedderConfig.Transformer.UseAbsolutePositionalEncoding;
-	TransCfg.Logger      := Logger;
-
-	_AddToLog('Creating Embeddings and Model structure...');
-	Embeddings := TPascalGPTEmbeddings.Create(EmbedCfg, Vocabulary);
-	Model := TPascalGPTModel.Create(TransCfg, EmbedCfg, Vocabulary, Embeddings);
+	Model := LoadTrainerExport(EmbedderConfig.ModelSafetensors, Logger, Vocabulary);
 	Model.SetUseGPU(CudaAvailable and EmbedderConfig.UseGPU);
-
-	_AddToLog('Loading weights from SafeTensors...');
-	try
-		Model.LoadSafetensors(EmbedderConfig.ModelSafetensors);
-	except
-		on E: Exception do
-		begin
-			Writeln('Error: Failed to load model weights: ' + E.Message);
-			Exit;
-		end;
-	end;
-
+	EmbedderConfig.Transformer.MaxSeqLength := Model.Config.MaxSeqLength;
+	EmbedderConfig.ChunkSize := EnsureRange(EmbedderConfig.ChunkSize, 1, Model.Config.MaxSeqLength);
+	EmbedderConfig.ChunkStride := Min(EmbedderConfig.ChunkStride, EmbedderConfig.ChunkSize);
 	SentenceEmbedder := TPascalGPTSentenceEmbeddings.Create(EmbedderConfig.SentenceEmbedding, Logger);
-
 	Result := True;
 end;
 
@@ -336,7 +259,7 @@ begin
 		begin
 			if i > 0 then SB.Append(',');
 			// FloatToStr uses regional settings, converting dot so it parses properly is important
-			SB.Append(FormatFloat('0.00000000', Matrix[i, ColumnIdx]));
+			SB.Append(FormatFloat('0.00000000', Matrix[i, ColumnIdx], TFormatSettings.Invariant));
 		end;
 		Result := SB.ToString;
 	finally
@@ -493,7 +416,6 @@ begin
 			RunEmbeddingGeneration;
 			SentenceEmbedder.Free;
 			Model.Free;
-			Embeddings.Free;
 			Vocabulary.Free;
 		end;
 
@@ -501,6 +423,9 @@ begin
 		Logger.Free;
 	except
 		on E: Exception do
+		begin
 			Writeln(E.ClassName, ': ', E.Message);
+			ExitCode := 1;
+		end;
 	end;
 end.

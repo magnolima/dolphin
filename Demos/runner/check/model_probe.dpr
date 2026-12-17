@@ -4,9 +4,9 @@ program model_probe;
 
 uses
   System.SysUtils, System.Classes, System.IOUtils, System.JSON, System.Math, System.Generics.Collections,
-  PascalGPT.Inference.Model;
+  PascalGPT.Inference.Model, PascalGPT.Inference.Qwen2;
 
-procedure CheckRejected(Model: TDolphinModel; const Tokens: array of Integer);
+procedure CheckRejected(Model: TInferenceModel; const Tokens: array of Integer);
 begin
   var Before := Model.Position;
   try
@@ -18,7 +18,7 @@ begin
   raise Exception.Create('Invalid input accepted or cache position changed');
 end;
 
-procedure RunSequence(Model: TDolphinModel; Sequence: TJSONObject; Output: TStream);
+procedure RunSequence(Model: TInferenceModel; Sequence: TJSONObject; Output, Trace: TStream);
 var
   Tokens: TArray<Integer>;
 begin
@@ -51,7 +51,9 @@ begin
     end;
   end;
   Model.Reset;
+  if Trace <> nil then (Model as TQwen2Model).LayerTrace := Trace;
   var Full := Model.Forward(Tokens);
+  if Trace <> nil then TQwen2Model(Model).LayerTrace := nil;
   if not CompareMem(@Last[0], @Full[Length(Full) - Model.VocabSize], Model.VocabSize * SizeOf(Single)) then
     raise Exception.Create('Last-row logits differ from full forward');
   Output.WriteBuffer(Full[0], Length(Full) * SizeOf(Single));
@@ -74,7 +76,7 @@ begin
   if ParamCount <> 3 then
     raise Exception.Create('Usage: model_probe <model folder or file> <probe.json> <logits.f32>');
   var PTX := TPath.Combine(ExtractFilePath(ParamStr(0)), 'PascalGPT_Inference.ptx');
-  var Model := TDolphinModel.Create(ParamStr(1), PTX);
+  var Model := ModelClassFor(ParamStr(1)).Create(ParamStr(1), PTX);
   try
     var Probe := TJSONObject.ParseJSONValue(TFile.ReadAllText(ParamStr(2)));
     try
@@ -83,8 +85,15 @@ begin
       var Sequences := Probe.GetValue<TJSONArray>('sequences');
       var Output := TFileStream.Create(ParamStr(3), fmCreate);
       try
-        for var Seq in Sequences do
-          RunSequence(Model, Seq as TJSONObject, Output);
+        var Trace: TStream := nil;
+        if Probe.GetValue<Boolean>('trace_layers', False) then
+          Trace := TFileStream.Create(ParamStr(3) + '.layers', fmCreate);
+        try
+          for var Seq in Sequences do
+            RunSequence(Model, Seq as TJSONObject, Output, Trace);
+        finally
+          Trace.Free;
+        end;
       finally
         Output.Free;
       end;

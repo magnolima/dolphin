@@ -1,489 +1,265 @@
-﻿{ ===============================================================================
-	Dolphin 🐬 PascalGPT is a Delphi-native framework for building and evaluating
-	GPT-style models.
-	It's designed for developers who want full control over tokenization, vocabulary,
-	and neural network logic — implemented natively in Object Pascal.
+﻿program pascalgpt.runner;
 
-	PascalGPT Runner Demo – simple CLI prompter using Generation API
-
-	Author: Magno Lima
-	Version: 1.0
-	Compatible: Delphi 12+
-
-	License: MIT License (see LICENSE file)
-
-	The MrMath library (represented by Matrix.pas) provides core matrix operations
-	such as Create(rows, cols). Source:	https://github.com/mikerabat/mrmath/wiki
-	=============================================================================== }
-
-program pascalgpt.runner;
-{$DEFINE LLMTUNNING}
 {$APPTYPE CONSOLE}
-{$R *.res}
 
 uses
-	System.SysUtils,
-	System.Classes,
-	System.Generics.Collections,
-	System.StrUtils,
-	System.IOUtils,
-	System.JSON,
-	Matrix,
-	pascalgpt.Types,
-	pascalgpt.CUDA,
-	pascalgpt.FP16Matrix,
-	pascalgpt.Model,
-	pascalgpt.Vocabulary,
-	pascalgpt.Helper.Configuration,
-	pascalgpt.Helpers,
-	pascalgpt.IO.SafeTensors,
-	pascalgpt.BPETokenizer,
-	pascalgpt.Generation,
-	pascalgpt.Storage;
+  System.SysUtils, System.IOUtils, System.Math,
+  PascalGPT.Inference.Model, PascalGPT.Inference.Tokenizer,
+  PascalGPT.Inference.Sampler, PascalGPT.Inference.GGUF, RunnerConsole;
 
 type
-	TRunnerContext = class
-	private
-		FModel: TPascalGPTModel;
-		FVocab: TPascalGPTVocabulary;
-		FFormat: (mdCache, mdSafeTensor);
-		FConfig: TTransformerConfig;
-		FEmbedConfig: TEmbeddingConfig;
-		FGenerator: TPascalGPTGenerator; // generation helper
-		FBPEProcessor: TBPEProcessor;
-		function LoadConfigHF(const FileName: string): Boolean;
-		function LoadConfigNative(const FileName: string): Boolean;
-		procedure DetectAndLoadConfig(const ModelDir: string);
-		procedure LoadVocabulary(const ModelDir: string);
-	public
-		constructor Create;
-		destructor Destroy; override;
-		procedure LoadModel(const Path: string);
-		procedure GeneratePrompt(const Prompt: string; const Config: TGenerationConfig);
-		procedure Infer(const Prompt: string; MaxTokens: Integer = 50);
-	end;
+  TOptions = record
+    ModelPath, Prompt: string;
+    Infer, ShowIDs, Chat: Boolean;
+    SystemText: string;
+    MaxTokens: Integer;
+    Sampling: TSamplingParams;
+  end;
 
-function GetArgValue(const Key: string): string;
+procedure Help;
+begin
+  WriteMessage(
+    'Dolphin CUDA runner (Dolphin, Hugging Face GPT-2, Qwen2 and SmolLM2)' + sLineBreak +
+    '  runner --model <folder | file.safetensors | Qwen2-Q8_0.gguf>' + sLineBreak +
+    '  runner infer --model <path> --prompt "Hello World" [options]' + sLineBreak +
+    'Default: independent completions. Enter exit or quit to leave.' + sLineBreak +
+    '  --chat                 Qwen2.5 GGUF conversation, /reset clears history' + sLineBreak +
+    '  --system TEXT          Override the GGUF chat system message' + sLineBreak +
+    '  --greedy               Choose the highest logit (temperature 0)' + sLineBreak +
+    '  --temperature T        Default 0.8' + sLineBreak +
+    '  --top-k K              Default 50, 0 keeps the full vocabulary' + sLineBreak +
+    '  --top-p P              Default 0.9, 1 disables nucleus filtering' + sLineBreak +
+    '  --repeat-penalty P     Default 1 (off), applied once per recent ID' + sLineBreak +
+    '  --repeat-last-n N      Recent tokens to consider (default 64)' + sLineBreak +
+    '  --seed N               Reproducible nonnegative seed per prompt' + sLineBreak +
+    '  --max-tokens N         Generation limit (default 100)' + sLineBreak +
+    '  --show-ids             Report sampled IDs on stderr, including EOS' + sLineBreak,
+    False);
+end;
+
+function ParseOptions: TOptions;
 var
-	I: Integer;
+  Index: Integer;
+  Option: string;
+
+  function Value: string;
+  begin
+    Inc(Index);
+    if Index > ParamCount then
+      raise EArgumentException.Create('Missing value for ' + Option);
+    Result := ParamStr(Index);
+  end;
+
+  function Number: Double;
+  begin
+    if not TryStrToFloat(Value, Result, TFormatSettings.Invariant) then
+      raise EArgumentException.Create('Invalid number for ' + Option);
+  end;
+
+  function Count: Integer;
+  begin
+    if not TryStrToInt(Value, Result) or (Result < 0) then
+      raise EArgumentException.Create('Expected a nonnegative integer for ' + Option);
+  end;
+
 begin
-	Result := '';
-	for I := 1 to ParamCount - 1 do
-		if SameText(ParamStr(I), Key) then
-			Exit(ParamStr(I + 1));
+  Result := Default(TOptions);
+  Result.MaxTokens := 100;
+  Result.Sampling := TSamplingParams.Defaults;
+  Randomize;
+  Result.Sampling.Seed := Random(MaxInt);
+  var Greedy := False;
+  Index := 1;
+  while Index <= ParamCount do
+  begin
+    Option := LowerCase(ParamStr(Index));
+    if Option = 'infer' then Result.Infer := True
+    else if Option = '--model' then Result.ModelPath := Value
+    else if Option = '--chat' then Result.Chat := True
+    else if Option = '--system' then Result.SystemText := Value
+    else if Option = '--prompt' then Result.Prompt := Value
+    else if Option = '--greedy' then Greedy := True
+    else if Option = '--show-ids' then Result.ShowIDs := True
+    else if Option = '--seed' then Result.Sampling.Seed := Count
+    else if Option = '--max-tokens' then Result.MaxTokens := Count
+    else if (Option = '--temp') or (Option = '--temperature') then Result.Sampling.Temperature := Number
+    else if (Option = '--topk') or (Option = '--top-k') then Result.Sampling.TopK := Count
+    else if (Option = '--topp') or (Option = '--top-p') then Result.Sampling.TopP := Number
+    else if Option = '--repeat-penalty' then Result.Sampling.RepeatPenalty := Number
+    else if Option = '--repeat-last-n' then Result.Sampling.RepeatLastN := Count
+    else raise EArgumentException.Create('Unknown option: ' + Option);
+    Inc(Index);
+  end;
+  if Result.ModelPath = '' then
+    raise EArgumentException.Create('Specify --model <folder, SafeTensors or GGUF file>');
+  if Result.Chat and not Result.ModelPath.EndsWith('.gguf', True) then
+    raise EArgumentException.Create('--chat requires a Qwen2.5 GGUF');
+  if (Result.SystemText <> '') and not Result.Chat then
+    raise EArgumentException.Create('--system requires --chat');
+  if Result.Infer and (Result.Prompt = '') then
+    raise EArgumentException.Create('infer requires a nonempty --prompt');
+  if not Result.Infer and (Result.Prompt <> '') then
+    raise EArgumentException.Create('Use infer with --prompt');
+  if Result.MaxTokens = 0 then
+    raise EArgumentException.Create('--max-tokens must be positive');
+  Result.Sampling.Validate;
+  if Greedy then Result.Sampling.Temperature := 0;
 end;
 
-function HasArg(const Key: string): Boolean;
+procedure Complete(Model: TInferenceModel; const Tokenizer: IInferenceTokenizer;
+  const Options: TOptions; const Prompt: string; var Conversation: TArray<Integer>);
 var
-	I: Integer;
+  Stream: TTokenStream;
+  Logits: TArray<Single>;
 begin
-	Result := False;
-	for I := 1 to ParamCount do
-		if SameText(ParamStr(I), Key) then
-			Exit(True);
+  var Text := Prompt;
+  if Options.Chat then
+  begin
+    if Prompt.Contains('<|im_start|>') or Prompt.Contains('<|im_end|>') then
+      raise EArgumentException.Create('Chat messages cannot contain ChatML delimiters');
+    Text := '<|im_start|>user'#10 + Prompt + '<|im_end|>'#10'<|im_start|>assistant'#10;
+    if Length(Conversation) = 0 then
+      Text := '<|im_start|>system'#10 + Options.SystemText + '<|im_end|>'#10 + Text;
+  end
+  else Model.Reset;
+  var Reused := Model.Position;
+  var History := Conversation + EncodePrompt(Tokenizer, Text);
+  var InputCount := Integer(Length(History));
+  if InputCount = 0 then
+    raise EArgumentException.Create('Expected a nonempty prompt after normalization');
+  if InputCount > Model.ContextLength then
+    raise EArgumentException.CreateFmt('Prompt has %d tokens, context limit is %d',
+      [InputCount, Model.ContextLength]);
+
+  var Sampler := TSampler.Create(Options.Sampling);
+  var Available := Model.ContextLength - InputCount;
+  var Limit := Min(Options.MaxTokens, Available);
+  var Reason := 'max-tokens';
+  if Limit = Available then Reason := 'context';
+  if Limit > 0 then
+    Logits := Model.Forward(Copy(History, Reused, InputCount - Reused), True);
+  SetLength(History, InputCount + Limit);
+  var Generated := 0;
+  while Generated < Limit do
+  begin
+    // Padded output heads may include trailing rows with no token ID.
+    if Length(Logits) > Tokenizer.VocabSize then SetLength(Logits, Tokenizer.VocabSize);
+    var ID := Sampler.Sample(Logits, History, InputCount + Generated);
+    History[InputCount + Generated] := ID;
+    Inc(Generated);
+    if Model.IsStopToken(ID) then
+    begin
+      Reason := 'eos';
+      Break;
+    end;
+    Stream.Append(Tokenizer.DecodeToken(ID));
+    if Generated < Limit then
+      Logits := Model.Forward([ID], True);
+  end;
+  Stream.Finish;
+  if Options.Chat and (Generated > 0) then
+  begin
+    // The last sampled token is pending, since no further forward pass was
+    // needed. Supply it with the next turn, replacing EOS with ChatML's close.
+    Conversation := Copy(History, 0, InputCount + Generated - Ord(Reason = 'eos')) +
+      Tokenizer.Encode('<|im_end|>'#10);
+    WriteMessage(Format('reused=%d', [Reused]) + sLineBreak);
+  end;
+  if Options.ShowIDs then
+  begin
+    var Trace := 'ids';
+    for var I := InputCount to InputCount + Generated - 1 do
+      Trace := Trace + ' ' + IntToStr(History[I]);
+    WriteMessage(Trace + sLineBreak);
+  end;
+  WriteMessage(Format('stop=%s prompt=%d generated=%d seed=%d',
+    [Reason, InputCount, Generated, Options.Sampling.Seed]) + sLineBreak);
 end;
 
-function CheckForCuda: Boolean;
+procedure Run;
 var
-	CUDADeviceInfo: TCUDADeviceInfo;
-const
-	GIGABYTE = 1073741824;
+  Tokenizer: IInferenceTokenizer;
+  Prompt: string;
+  Conversation: TArray<Integer>;
 begin
-	Result := False;
-	try
-		TCUDAContext.Initialize;
-		Result := TCUDAContext.IsCUDAAvailable;
-		if Result then
-		begin
-			CUDADeviceInfo := TCUDAContext.GetDeviceInfo;
-			WriteLn(Format('%s', [CUDADeviceInfo.DeviceName]));
-			WriteLn(Format(' * CUDA Version: %d - CUDA Cores %d', [CUDADeviceInfo.DriverVersion div 1000,
-				 CUDADeviceInfo.CUDACoresCount]));
-			WriteLn(Format(' * VRAM Free/Total: %0.1f/%1.f GB', [CUDADeviceInfo.FreeMemory / GIGABYTE,
-				 CUDADeviceInfo.TotalMemory / GIGABYTE]));
-			WriteLn('');
-		end
-		else
-			WriteLn('CUDA is not installed or not available.');
-	except
-		WriteLn('Error trying to initialize CUDA.');
-	end;
+  if (ParamCount = 0) or SameText(ParamStr(1), '--help') or SameText(ParamStr(1), '-h') then
+  begin
+    Help;
+    Exit;
+  end;
+  var Options := ParseOptions;
+  var Folder := ExpandFileName(Options.ModelPath);
+  if not DirectoryExists(Folder) then
+  begin
+    if not FileExists(Folder) then
+      raise EArgumentException.Create('Model path not found: ' + Folder);
+    if not (Folder.EndsWith('.safetensors', True) or Folder.EndsWith('.safetensors.index.json', True)
+      or Folder.EndsWith('.gguf', True)) then
+      raise EArgumentException.Create('Expected SafeTensors or GGUF');
+    Folder := ExtractFilePath(Folder);
+  end;
+  if Options.Chat then
+  begin
+    var GG := TQwenGGUF.Create(Options.ModelPath);
+    try
+      var DefaultSystem := GG.ChatSystem;
+      if Options.SystemText = '' then Options.SystemText := DefaultSystem;
+    finally
+      GG.Free;
+    end;
+  end;
+  var ModelClass := ModelClassFor(Options.ModelPath);
+  if Options.ModelPath.EndsWith('.gguf', True) then Tokenizer := ModelClass.Tokenizer(Options.ModelPath)
+  else Tokenizer := ModelClass.Tokenizer(TPath.Combine(Folder, 'tokenizer.json'));
+  var PTX := TPath.Combine(ExtractFilePath(ParamStr(0)), 'PascalGPT_Inference.ptx');
+  var Model := ModelClass.Create(Options.ModelPath, PTX, Tokenizer.VocabSize);
+  try
+    if (Model.BosID < 0) or (Model.EosID < 0) then
+      raise EArgumentException.Create('config.json requires bos_token_id and eos_token_id');
+    if not Model.SupportsCache then
+      raise EArgumentException.Create('Completion requires causal attention');
+    if Options.Infer then
+      Complete(Model, Tokenizer, Options, Options.Prompt, Conversation)
+    else
+    begin
+      var Input := TPromptReader.Create;
+      try
+        if Options.Chat then WriteMessage('Chat. /reset clears history. Type quit to leave.' + sLineBreak)
+        else WriteMessage('Dolphin completion. Type exit or quit to leave.' + sLineBreak);
+        while Input.ReadPrompt(Prompt) do
+        begin
+          if SameText(Prompt.Trim, 'exit') or SameText(Prompt.Trim, 'quit') then Break;
+          if Prompt = '' then Continue;
+          try
+            if Options.Chat and SameText(Prompt.Trim, '/reset') then
+            begin
+              Model.Reset;
+              Conversation := nil;
+              Continue;
+            end;
+            Complete(Model, Tokenizer, Options, Prompt, Conversation);
+          except
+            on E: EArgumentException do WriteMessage(E.Message + sLineBreak);
+            on E: EConvertError do WriteMessage(E.Message + sLineBreak);
+          end;
+        end;
+      finally
+        Input.Free;
+      end;
+    end;
+  finally
+    Model.Free;
+  end;
 end;
 
-{ TRunnerContext }
-
-constructor TRunnerContext.Create;
 begin
-	inherited;
-	FModel := nil;
-	FVocab := nil;
-	FGenerator := nil;
-	FBPEProcessor := nil;
-end;
-
-destructor TRunnerContext.Destroy;
-begin
-	FGenerator.Free;
-	FModel.Free;
-	FVocab.Free;
-	FBPEProcessor.Free;
-	inherited;
-end;
-
-function TRunnerContext.LoadConfigHF(const FileName: string): Boolean;
-var
-	JSON: TJSONObject;
-	Content: string;
-begin
-	Result := False;
-	try
-		Content := TFile.ReadAllText(FileName);
-		JSON := TJSONObject.ParseJSONValue(Content) as TJSONObject;
-		if JSON = nil then
-			Exit;
-		try
-			// Map HF config to PascalGPT config
-			if not JSON.TryGetValue<Integer>('n_embd', FConfig.EmbedDim) then
-				JSON.TryGetValue<Integer>('hidden_size', FConfig.EmbedDim);
-			FConfig.HiddenDim := FConfig.EmbedDim * 4;
-			JSON.TryGetValue<Integer>('n_inner', FConfig.HiddenDim);
-			JSON.TryGetValue<Integer>('n_layer', FConfig.NumLayers);
-			JSON.TryGetValue<Integer>('n_head', FConfig.NumHeads);
-			JSON.TryGetValue<Integer>('n_positions', FConfig.MaxSeqLength);
-			// Embedding config
-			FEmbedConfig.EmbedDim := FConfig.EmbedDim;
-			FEmbedConfig.MaxSeqLength := FConfig.MaxSeqLength;
-			JSON.TryGetValue<Integer>('vocab_size', FEmbedConfig.VocabSize);
-			Result := True;
-			WriteLn('Loaded HF config: ', FileName);
-		finally
-			JSON.Free;
-		end;
-	except
-		on E: Exception do
-			WriteLn('Error loading HF config: ', E.Message);
-	end;
-end;
-
-function TRunnerContext.LoadConfigNative(const FileName: string): Boolean;
-var
-	TrainingConfig: TTrainingConfig;
-	MinFreq: Integer;
-	FullLog: Boolean;
-begin
-	Result := False;
-	try
-		LoadConfigurations(FileName, '', FEmbedConfig, FConfig, TrainingConfig, MinFreq, FullLog);
-		Result := True;
-		WriteLn('Loaded native config: ', FileName);
-	except
-		on E: Exception do
-			WriteLn('Error loading native config: ', E.Message);
-	end;
-end;
-
-procedure TRunnerContext.DetectAndLoadConfig(const ModelDir: string);
-var
-	ConfigPath: string;
-begin
-	ConfigPath := TPath.Combine(ModelDir, 'config.json');
-	if not FileExists(ConfigPath) then
-		raise Exception.Create('config.json not found in ' + ModelDir);
-	if not LoadConfigHF(ConfigPath) or (FConfig.NumLayers = 0) then
-		if LoadConfigNative(ConfigPath) then
-			raise Exception.Create('Failed to parse config.json');
-	if FEmbedConfig.VocabSize = 0 then
-		FEmbedConfig.VocabSize := 10000;
-		
-	// Initialize all missing config fields with defaults for inference
-	// These are required for validation but not present in HF configs
-	FEmbedConfig.InitScale := 0.02; // Xavier init scale (not used in inference but required for validation)
-	FEmbedConfig.ActivationType := actGELU;
-	FEmbedConfig.BroadcastAxis := baRow;
-	FEmbedConfig.UseAbsolutePositionalEncoding := true; // Default to absolute encoding
-	
-	// Initialize transformer config defaults
-	FConfig.DropoutRate := 0.0; // No dropout for inference
-	FConfig.FFActivation := actGELU; // Default activation
-	FConfig.FFDropoutRate := 0.0;
-	FConfig.FFInitScale := 0.02;
-	FConfig.UsePreNorm := true; // Modern transformer architecture
-	FConfig.UseCausalMask := true; // Autoregressive generation
-	FConfig.Temperature := 1.0;
-	FConfig.UseRoPE := false; // Default to no rotary embeddings
-	FConfig.UseAbsolutePositionalEncoding := true;
-	FConfig.UseBias := true; // Default to using bias in linear layers
-	
-	// CUDA  is a hardware dependent, disable it by force false
-  TCUDAContext.Initialize;
-	FConfig.IsCUDAAvailable := TCUDAContext.IsCUDAAvailable;
-end;
-
-procedure TRunnerContext.LoadVocabulary(const ModelDir: string);
-var
-	CachePath, BPEPath: string;
-begin
-	CachePath := TPath.Combine(ModelDir, TOKENIZATION_DB);
-	if FileExists(CachePath) then
-	begin
-		WriteLn('Loading vocabulary from cache: ', CachePath);
-		
-		// Initialize database connection before model creation
-		TPascalGPTStorage.TryCreateEmbeddingCache(FEmbedConfig);
-		
-		// Load from SQLite cache via Storage
-		FEmbedConfig.LoadFromCache := True;
-		FEmbedConfig.LoadDictionary := True; // Load token dictionary from embeddings table
-		FVocab := nil; // Model will create it from cache
-		Exit;
-	end;
-
-(*
-	// Priority 1: Native PascalGPT cache (.pgpt files)
-	CachePath := TPath.Combine(ModelDir, TOKENIZATION_DB);
-	if FileExists(CachePath) then
-	begin
-		WriteLn('Loading vocabulary from cache: ', CachePath);
-		// Load from SQLite cache via Storage
-		FEmbedConfig.LoadFromCache := True;
-		FVocab := nil; // Model will create it from cache
-		Exit;
-	end;
-
-	// Also check for old .cached extension
-	CachePath := TPath.Combine(ModelDir, TOKENIZATION_DB);
-	if FileExists(CachePath) then
-	begin
-		WriteLn('Loading vocabulary from cache: ', CachePath);
-		FEmbedConfig.LoadFromCache := True;
-		FVocab := nil;
-		Exit;
-	end;
-
-	// Priority 2: Text-based vocab files
-	FVocab := TPascalGPTVocabulary.Create;
-	FEmbedConfig.LoadFromCache := False;
-
-	BPEPath := TPath.Combine(ModelDir, 'vocab.json');
-	if FileExists(BPEPath) then
-	begin
-		WriteLn('Loading vocabulary from: ', BPEPath);
-		FVocab.LoadBPEModel(BPEPath);
-		Exit;
-	end;
-
-	BPEPath := TPath.Combine(ModelDir, 'tokenizer.model');
-	if FileExists(BPEPath) then
-	begin
-		WriteLn('Loading vocabulary from: ', BPEPath);
-		FVocab.LoadBPEModel(BPEPath);
-		Exit;
-	end;
-
-	// HuggingFace Convention
-	BPEPath := TPath.Combine(ModelDir, 'vocab.json');
-	if FileExists(BPEPath) then
-	begin
-		var MergesPath := TPath.Combine(ModelDir, 'merges.txt');
-		if FileExists(MergesPath) then
-		begin
-			WriteLn('Found vocab.json and merges.txt (HuggingFace format).');
-			WriteLn('Native loading not yet implemented. Use .pgpt cache from trainer.');
-		end
-		else
-			WriteLn('Found vocab.json but missing merges.txt.');
-	end;
-*)
-	WriteLn('WARNING: No vocabulary files found. Vocabulary may be empty.');
-end;
-
-procedure TRunnerContext.LoadModel(const Path: string);
-var
-	Ext, BasePath, SafeTensorFile: string;
-begin
-	Ext := ExtractFileExt(Path).ToLower;
-
-	// Determine BasePath and SafeTensorFile
-	if Ext = '.safetensors' then
-	begin
-		SafeTensorFile := Path;
-		BasePath := ExtractFilePath(Path);
-	end
-	else if DirectoryExists(Path) then
-	begin
-		BasePath := Path;
-		SafeTensorFile := TPath.Combine(Path, 'model.safetensors');
-	end
-	else
-	begin
-		// Assume Path is a base name without extension
-		BasePath := ExtractFilePath(Path);
-		if BasePath = '' then
-			BasePath := '.';
-		SafeTensorFile := Path + '.safetensors';
-		if not FileExists(SafeTensorFile) then
-			SafeTensorFile := TPath.Combine(BasePath, 'model.safetensors');
-	end;
-
-	// Validate: Safetensors is REQUIRED for inference
-	if not FileExists(SafeTensorFile) then
-		raise Exception.CreateFmt('Safetensors file not found: %s. Cannot run inference without weights.', [SafeTensorFile]);
-
-	if BasePath = '' then
-		BasePath := ExtractFilePath(SafeTensorFile);
-	if BasePath = '' then
-		BasePath := '.';
-
-	// Load configuration
-	DetectAndLoadConfig(BasePath);
-
-	// Load vocabulary (sets FVocab and FEmbedConfig.LoadFromCache)
-	LoadVocabulary(BasePath);
-
-	// Initialize model structure
-	WriteLn('Initializing Model...');
-	FModel := TPascalGPTModel.Create(FConfig, FEmbedConfig, FVocab);
-
-	// If vocabulary was loaded from cache, retrieve it from model
-	if FVocab = nil then
-		FVocab := FModel.Vocabulary;
-
-	// Load trained weights from Safetensors
-	WriteLn('Loading Weights from Safetensors...');
-	FModel.LoadSafetensors(SafeTensorFile);
-
-	// Create BPE Processor
-	if Assigned(FVocab) and Assigned(FVocab.Frequencies) then
-		FBPEProcessor := TBPEProcessor.Create(FVocab.Frequencies)
-	else
-		raise Exception.Create('Vocabulary or frequencies not available. Cannot create BPE processor.');
-
-	// Create generation helper
-	FGenerator := TPascalGPTGenerator.Create(FModel, FBPEProcessor);
-
-	WriteLn('Model loaded successfully.');
-	FModel.ShowStatistics;
-end;
-
-procedure TRunnerContext.GeneratePrompt(const Prompt: string; const Config: TGenerationConfig);
-var
-	OnToken: TProc<string>;
-begin
-	if FGenerator = nil then
-		raise Exception.Create('Generator not initialized');
-	OnToken := procedure(TokenStr: string)
-		begin
-			Write(TokenStr);
-		end;
-	FGenerator.GenerateStream(Prompt, Config, OnToken);
-	WriteLn;
-end;
-
-procedure TRunnerContext.Infer(const Prompt: string; MaxTokens: Integer);
-var
-	Cfg: TGenerationConfig;
-begin
-	Cfg := TGenerationConfig.Default;
-	Cfg.MaxTokens := MaxTokens;
-	GeneratePrompt(Prompt, Cfg);
-end;
-
-procedure PrintHelp;
-begin
-	WriteLn('PascalGPT Runner - CLI Text Generation');
-	WriteLn('Usage: pascalgpt.runner --model <path> [options]');
-	WriteLn('       pascalgpt.runner infer --model <path> --prompt "Text" [options]');
-	WriteLn('');
-	WriteLn('Modes:');
-	WriteLn('  (default)   Interactive REPL - type prompts, get responses');
-	WriteLn('  infer       One-shot generation with --prompt');
-	WriteLn('');
-	WriteLn('Options:');
-	WriteLn('  --model <path>     Path to model folder or .safetensors file (required)');
-	WriteLn('  --prompt "Text"    Prompt text (for infer mode)');
-	WriteLn('  --topk N           Top-K sampling (default: 50)');
-	WriteLn('  --topp P           Top-P (nucleus) sampling (default: 0.9)');
-	WriteLn('  --temp T           Temperature (default: 0.8)');
-	WriteLn('  --max-tokens N     Max tokens to generate (default: 100)');
-end;
-
-function ParseGenerationConfig: TGenerationConfig;
-var
-	Val: string;
-begin
-	Result := TGenerationConfig.Default;
-
-	Val := GetArgValue('--topk');
-	if Val <> '' then
-		Result.TopK := StrToIntDef(Val, Result.TopK);
-
-	Val := GetArgValue('--topp');
-	if Val <> '' then
-		Result.TopP := StrToFloatDef(Val, Result.TopP);
-
-	Val := GetArgValue('--temp');
-	if Val <> '' then
-		Result.Temperature := StrToFloatDef(Val, Result.Temperature);
-
-	Val := GetArgValue('--max-tokens');
-	if Val <> '' then
-		Result.MaxTokens := StrToIntDef(Val, Result.MaxTokens);
-end;
-
-var
-	runner: TRunnerContext;
-	Cmd, ModelPath, Prompt: string;
-	Cfg: TGenerationConfig;
-	IsInferMode: Boolean;
-
-begin
-	// Check for --model anywhere in params
-	ModelPath := GetArgValue('--model');
-
-	if (ParamCount < 1) or (ModelPath = '') then
-	begin
-		PrintHelp;
-		Exit;
-	end;
-
-	// Determine mode: 'infer' command or default interactive
-	Cmd := ParamStr(1).ToLower;
-	IsInferMode := (Cmd = 'infer');
-
-	// Parse generation config from CLI
-	Cfg := ParseGenerationConfig;
-
-	runner := TRunnerContext.Create;
-	try
-		runner.LoadModel(ModelPath);
-
-		if IsInferMode then
-		begin
-			// One-shot inference mode
-			Prompt := GetArgValue('--prompt');
-			if Prompt = '' then
-				Prompt := 'Hello world';
-			runner.GeneratePrompt(Prompt, Cfg);
-		end
-		else
-		begin
-			// Interactive REPL mode (default)
-			WriteLn('Interactive mode. Type "exit" or "quit" to leave.');
-			while True do
-			begin
-				Write('> ');
-				Readln(Prompt);
-				if Trim(Prompt) = '' then
-					Continue;
-				if SameText(Prompt, 'exit') or SameText(Prompt, 'quit') then
-					Break;
-				runner.GeneratePrompt(Prompt, Cfg);
-			end;
-		end;
-	except
-		on E: Exception do
-			WriteLn('Error: ', E.Message);
-	end;
-	runner.Free;
-
+  try
+    Run;
+  except
+    on E: Exception do
+    begin
+      ExitCode := 1;
+      WriteMessage('Error: ' + E.Message + sLineBreak);
+    end;
+  end;
 end.
