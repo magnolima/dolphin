@@ -96,3 +96,9 @@ $RECYCLE.BIN/
 *.dcu
 *.deployproj
 *.stat
+
+# Sandbox: build outputs, models, logs and checks. Only the datasets and
+# configuration files the demos need are kept in the repository.
+output/*
+!output/datasets/
+!output/config*.json

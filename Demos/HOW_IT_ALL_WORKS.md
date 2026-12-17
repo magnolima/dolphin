@@ -317,7 +317,7 @@ If you want the smallest practical loop:
 ```bash
 demos\trainer\pascalgpt.trainer.exe -c config.json -train config.train.json dataset.txt
 demos\finetuner\pascalgpt.finetuner.exe
-demos\runner\pascalgpt.runner.exe -c config.json -m model.safetensors
+output\runner.exe --model output\model\<dataset>
 ```
 Note: finetuner demo relies on instruction.json for its configuration.
 

@@ -83,7 +83,6 @@ Logserver - this UI can be found in the logserver folder
 | **PascalGPT.CUDA.pas** | **NVIDIA CUDA driver core management**, handling context creation, device memory, and kernel launches. |
 | **PascalGPT.CUDA.Kernels.pas** | Manages **PTX kernel loading** for GPU operations (MatMul, GELU, Softmax, LayerNorm, RoPE, AdamW, etc.). |
 | **PascalGPT.CUDA.Math.pas** | High-level math interface with **adaptive CPU/GPU dispatch**, performance calibration, and **memory pool** management. |
-| **PascalGPT.CUDA.BatchBuffers.pas** | **Batch buffer management** for GPU training with efficient memory allocation. |
 | **PascalGPT.Cuda.DeviceAttribute.pas** | Helper unit for **CUDA device properties** and capability querying. |
 | **PascalGPT.DataFrame.pas** | A **Pandas-like columnar DataFrame** for data science, handling multi-threaded CSV loading, Normalization, Label Encoding, and direct GPU batch extraction. |
 | **PascalGPT.Dataset.pas** | Dataset management for processing large text files and organizing `TTrainingExample` records. |
@@ -91,7 +90,7 @@ Logserver - this UI can be found in the logserver folder
 | **PascalGPT.Embeddings.pas** | **Token and positional embedding layer** with **Xavier/Glorot initialization** and sinusoidal encoding. |
 | **PascalGPT.FP16Matrix.pas** | Implements **Half-Precision (FP16) matrix operations** for 50% memory reduction. |
 | **PascalGPT.FeedForward.pas** | Feed-forward neural network layer with multiple **activation functions** and GPU acceleration. |
-| **PascalGPT.Generation.pas** | **Text generation strategies** — Greedy, Temperature, Top-K, and Top-P (Nucleus) sampling. |
+| **PascalGPT.Inference.*.pas** | **GPU inference runner** — Dolphin, GPT-2, Qwen2, Llama and GGUF models; Greedy, Temperature, Top-K and Top-P sampling. See `Demos/runner/README.md`. |
 | **PascalGPT.Helper.Configuration.pas** | Manages **JSON configuration files** for model, training, and runtime settings. |
 | **PascalGPT.Helpers.pas** | Core utilities including matrix helpers, Softmax, **RoPE functions**, and Safetensors metadata. |
 | **PascalGPT.Instructor.pas** | Specialized training loop for **instruction tuning** datasets (like Alpaca). |
@@ -100,7 +99,6 @@ Logserver - this UI can be found in the logserver folder
 | **PascalGPT.Model.pas** | Top-level GPT model structure managing layer orchestration and forward/backward passes. |
 | **PascalGPT.Optimizer.pas** | **Adam and AdamW optimization** with GPU-accelerated optimizer step. |
 | **PascalGPT.Storage.pas** | **SQLite database backend** for vocabulary, BPE rules, and embeddings persistence. |
-| **PascalGPT.TestMatMul.pas** | Testing and benchmarking utilities for **matrix multiplication performance** validation. |
 | **PascalGPT.Training.pas** | Training loop implementation with **micro-batching**, **early stopping**, and progress callbacks. |
 | **PascalGPT.Training.Logger.pas** | **JSONL training logger** for real-time metrics and external monitoring. |
 | **PascalGPT.Training.VRAMOptimization.pas** | **VRAM optimization strategies** including gradient accumulation and memory-efficient training. |

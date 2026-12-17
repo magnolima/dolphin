@@ -108,14 +108,12 @@ The Dolphin repository root is the `/lib` directory, which contains all framewor
     - `PascalGPT.CUDA.pas` - CUDA initialization and device management
     - `PascalGPT.CUDA.Math.pas` - GPU-accelerated matrix operations
     - `PascalGPT.CUDA.Kernels.pas` - Custom CUDA kernel wrappers
-    - `PascalGPT.CUDA.BatchBuffers.pas` - GPU memory pooling
 
   - **Tokenization & I/O:**
     - `PascalGPT.BPETokenizer.pas` - Byte Pair Encoding tokenizer
     - `PascalGPT.Vocabulary.pas` - Vocabulary management
     - `PascalGPT.IO.SafeTensors.pas` - SafeTensors format reader/writer
     - `PascalGPT.Storage.pas` - Model checkpoint management
-    - `PascalGPT.Generation.pas` - Text generation utilities
 
   - **Utilities:**
     - `PascalGPT.FP16Matrix.pas` - Half-precision matrix storage
@@ -310,27 +308,9 @@ The demo will:
 - Run the training loop according to config.train.json.
 - Save model weights to model.safetensors.
 
-4. **Generate Text from Delphi Code** (WIP)
+4. **Generate Text**
 
-In Delphi, you can generate text using the generator class:
-
-```
-var
-  Generator: TPascalGPTGenerator;
-  GenConfig: TGenerationConfig;
-begin
-  GenConfig := TGenerationConfig.Default;
-  GenConfig.Temperature := 0.8;
-
-  Generator := TPascalGPTGenerator.Create(Model, Tokenizer);
-  try
-    Writeln(Generator.Generate('Once upon a time', GenConfig));
-  finally
-    Generator.Free;
-  end;
-end;
-```
-> Note: In the demo, model loading and generator creation is usually already wired; you mostly need to adjust configs and then call generation.
+Use the GPU runner; see `Demos/runner/README.md`.
 
 ## Architecture Overview
 
@@ -405,8 +385,8 @@ Generates JSONL format training logs for real-time monitoring and visualization 
 - VRAM Optimization (PascalGPT.Training.VRAMOptimization)
 Utilities for memory-efficient training including GPU cache management and micro-batch calculations.
 
-- Generation (PascalGPT.Generation)
-Implements text generation with sampling strategies (temperature, top-k, top-p) for inference.
+- Inference (PascalGPT.Inference.*)
+GPU inference runner units: model loading (Dolphin, SafeTensors, GGUF), tokenizers and sampling (temperature, top-k, top-p). See `Demos/runner/README.md`.
 
 - Storage (PascalGPT.Storage)
 Manages model checkpoints, saving/loading weights, and SafeTensors format handling.
@@ -927,36 +907,14 @@ The process will:
 
 ### 3. Text Generation
 
-Use the runner demo for text generation:
+Text generation uses the GPU runner in `Demos/runner` (Dolphin, GPT-2, Qwen2, Llama and Qwen2 GGUF models):
 
 ```bash
-# From the lib directory
-demos\runner\pascalgpt.runner.exe -c config.json -m model.safetensors
+Demos\runner\build_runner.bat
+output\runner.exe --model output\model\reddit-posts_gpu
 ```
 
-Or build and run from Delphi IDE:
-- Open `demos/runner/pascalgpt.runner.dpr`
-- Set platform to Win64
-- Build and Run (F9)
-
-Basic pattern in code:
-
-```
-var
-  Generator: TPascalGPTGenerator;
-  GenConfig: TGenerationConfig;
-begin
-  GenConfig := TGenerationConfig.Default;
-  GenConfig.Temperature := 0.8;
-
-  Generator := TPascalGPTGenerator.Create(Model, Tokenizer);
-  try
-    Writeln(Generator.Generate('Once upon a time', GenConfig));
-  finally
-    Generator.Free;
-  end;
-end;
-```
+Options, chat mode and supported models are in `Demos/runner/README.md`.
 
 ## Data Science & DataFrame
 
