@@ -97,8 +97,10 @@ $RECYCLE.BIN/
 *.deployproj
 *.stat
 
-# Sandbox: build outputs, models, logs and checks. Only the datasets and
-# configuration files the demos need are kept in the repository.
-output/*
-!output/datasets/
-!output/config*.json
+# Not part of the published project: the output sandbox (builds, models,
+# logs, checks), the VectaLM reference project, the agents' chat logs and
+# downloaded or trained model folders. Lib/ and Demos/ are the project.
+output/
+VectaLM/
+ai-chat/
+models/
