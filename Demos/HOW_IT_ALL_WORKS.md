@@ -1,21 +1,18 @@
-﻿# Dolphin 🐬 How It All Works
+# Dolphin 🐬 How It All Works
 
-A quick manual for Dolphin, to understand the  Pascal GPT for developers with zero or mixed ML background.
-
-This is not a full API reference.  
-It is a guided map of the main ideas, the pipeline, and what each stage produces.
+This guide follows a text corpus through the Dolphin trainer and shows how to generate text from the exported model with the Dolphin runner.
 
 ## 1. What You Are Building
 
 **Dolphin** is a decoder-only Transformer framework (GPT-style) implemented in Object Pascal.
 
-At a high level, it does this:
+With the default `FullModel` objective, the trainer and runner take these steps.
 
 1. Read raw text data.
 2. Convert text into tokens (numbers).
-3. Learn vector representations (embeddings).
-4. Train a Transformer to predict the next token.
-5. Save artifacts (weights, vocab, configs, logs) for reuse and inference.
+3. Look up a vector (embedding) for each token.
+4. Train the embeddings and Transformer weights together to predict the next token.
+5. Export the model and tokenizer. The runner loads them to generate text from a new prompt.
 
 Think of it as a factory pipeline:
 
@@ -87,17 +84,14 @@ Why:
 - Data quality sets the upper bound of model quality.
 - Clean, representative text usually matters more than exotic training tricks.
 
-What happens:
-- Load text corpus.
-- Build train/validation splits.
-- Create training sequences based on sequence mode.
+On a fresh run, the trainer loads the corpus and builds the BPE vocabulary from all examples (Room 2). For next-token training, it then shuffles and splits the example indices into training and validation sets. Each set is tokenized and converted to sequences separately, so windows from one example stay in the same set.
 
 How PascalGPT does it:
 - Main units: `PascalGPT.Dataset.pas`, `PascalGPT.DatasetUtils.pas`.
 - Sequence modes from config:
   - `Truncate`: clips to max length
-  - `Chunk`: overlapping windows for long text
-  - `Packed`: dense stream for efficiency
+  - `Chunk` splits each long example into windows. `ChunkLen` sets the window length and `ChunkStride` sets the distance between starts.
+  - `Packed` joins tokenized examples within each split into a stream and slices it into context-sized sequences.
 
 **Structured Data (DataFrames):**
 For structured ML data (e.g., CSVs with numerical features and categories), PascalGPT provides `TDataFrame` (`PascalGPT.DataFrame.pas`), which acts as a fully-featured pre-processing engine for Machine Learning. Key capabilities include:
@@ -112,8 +106,8 @@ Output:
 
 Beginner example:
 - Dataset line: "`Pascal is fast and explicit.`"
-- With `MaxSeqLen=4` and `Truncate`, extra tokens are cut.
-- With `Chunk`, long text is split into overlapping windows to keep more context.
+- With `MaxSeqLength=4` and `Truncate`, extra tokens are cut.
+- With `ChunkLen=4` and `ChunkStride=2`, adjacent full windows share two tokens. A stride of four gives consecutive windows with no overlap.
 
 ### Room 2: Tokenization and Vocabulary
 
@@ -135,9 +129,7 @@ How PascalGPT does it:
 - Learns merge rules from corpus statistics.
 - Encodes text to IDs and decodes IDs back to text.
 
-Typical artifacts:
-- `vocab` data (`vocab.json`, `vocab.db`, depending on flow)
-- `merges.txt`
+The trainer exports `tokenizer.json`, which the runner reads. It also writes the vocabulary and BPE merge rules as `vocab.json` and `merges.txt`. Choosing `TokenizerOnly` ends the run here.
 
 Beginner example:
 - Text: "`training pipeline`"
@@ -156,7 +148,7 @@ Small intro:
 
 What happens:
 - Token embeddings are looked up.
-- Position information is added (absolute positional encoding or RoPE).
+- With absolute positional encoding, position vectors are added to the embeddings. With RoPE, attention rotates the query and key vectors according to their positions.
 
 How PascalGPT does it:
 - Main unit: `PascalGPT.Embeddings.pas`.
@@ -164,6 +156,7 @@ How PascalGPT does it:
 
 Output:
 - Numeric vectors ready for Transformer blocks.
+- The `EmbeddingsOnly` objective stops after exporting the tokenizer and initial embedding table, before Transformer training.
 
 Beginner example:
 - Token ID `42` becomes a vector like `[0.12, -0.44, 0.08, ...]`.
@@ -204,6 +197,7 @@ At epoch end, an external LLM can propose hyperparameter updates (for example Le
 
 Output:
 - Updated model parameters and training metrics.
+- `SentenceEmbeddings` takes a separate training path that reads sentence pairs from JSONL and trains with a contrastive objective.
 
 Beginner example (single step):
 1. Input tokens: "`PascalGPT learns from`"
@@ -212,6 +206,8 @@ Beginner example (single step):
 4. Loss is high if "`text`" got low probability, then gradients update weights.
 
 ### Room 4.1: Instruction Tuning (The Instructor)
+
+This is an optional step after pretraining. On a fresh run the trainer's `FineTune` objective starts with new weights. To train an existing export on instruction/response examples, use the [finetuner demo](finetuner/pascalgpt.finetuner.dpr). Its [instruction.json](finetuner/instruction.json) specifies the base weights and instruction dataset.
 
 Why:
 - Standard training (pretraining) merely teaches the model to predict the next word in a document. It doesn't teach the model to follow instructions or act as an assistant.
@@ -245,22 +241,17 @@ Small intro:
 - An artifact is any file produced by the pipeline that is needed later.
 - In practice, missing one key artifact (for example vocab or config) can break reproducibility even if weights exist.
 
-Common PascalGPT artifacts:
-- `model.safetensors`: trained weights/checkpoint
-- `config.json`: architecture/training settings
-- vocabulary files: tokenizer state
-- training logs (`.jsonl`): step/epoch metrics
-- optional embedding exports (objective-dependent): `embeddings.npy`, cached files
+The trainer writes each run under `model\<dataset>` in its working directory, using the dataset filename without its extension.
 
-Inference flow:
-1. Encode prompt text into token IDs.
-2. Run model forward to get next-token probabilities.
-3. Sample next token (temperature/top-k/top-p).
-4. Repeat until stop condition.
-5. Decode tokens into final text.
+| What you want to do | Files to look for |
+|---|---|
+| Generate text from a Dolphin export | Keep `model.safetensors` (weights), `config.json` (architecture), and `tokenizer.json` together. Pass the folder to the runner. |
+| Continue an interrupted run | Use the same dataset and compatible settings with `-resume`. The trainer checks its per-model cache and restores the weights and training position from `cache\checkpoint.bin`. It removes this checkpoint after a completed run. |
+| Inspect the training setup and results | `<dataset>.json` is a copy of the base trainer configuration. Keep any separate `-train` overrides used for the run. The `.jsonl` logs record training metrics, and `Embeddings.npy` contains the exported embedding table. |
 
-Main inference unit:
-- `PascalGPT.Generation.pas`
+The [runner](runner/pascalgpt.runner.dpr) encodes the prompt, computes scores for the next token and chooses one using greedy decoding or sampling. It streams decoded text until it reaches a stop token, the requested token limit, or the context limit.
+
+Dolphin exports support interactive completion, single-prompt inference, and piped prompts. The runner also supports compatible GPT-2, Qwen2/Qwen2.5 and Llama-family SafeTensors models. GGUF loading is specific to Qwen2, and multi-turn `--chat` requires a Qwen2.5 GGUF with a supported embedded ChatML template. See the [runner README](runner/README.md) for supported tokenizers, weight formats, and GPU requirements.
 
 Beginner example:
 - Prompt: "`Object Pascal is`"
@@ -288,19 +279,19 @@ Use this order when onboarding a new developer.
 
 2. Stage B: Data and tokenizer first
 - Goal: understand why data + tokenization decisions dominate downstream behavior.
-- Read: `DOCS/WIKI.md` sections on Usage Guide and Core Components.
+- Read the wiki's [Usage Guide](../WIKI.md#usage-guide) and [Core Components](../WIKI.md#core-components).
 - Mini exercise: compare token length of the same sentence under two tokenizer settings/corpora.
 - Done when: person can choose between `Truncate`, `Chunk`, and `Packed` and justify it.
 
 3. Stage C: Training mechanics
 - Goal: connect loss curves to what is happening in the model.
-- Read: `DOCS/WIKI.md` sections Training Features and JSONL Training Logs.
+- Read [Training Features](../WIKI.md#training-features) and [JSONL Training Logs](../WIKI.md#jsonl-training-logs).
 - Mini exercise: observe 1 epoch and explain one likely reason for a rising validation loss.
 - Done when: person can interpret a bad run (overfitting, unstable loss, OOM risk) and propose a change.
 
 4. Stage D: Artifacts and reproducibility
 - Goal: know what files must be preserved to reproduce results.
-- Read: `DOCS/WIKI.md` sections Training Objectives and Usage Guide.
+- Read [Training Objectives](../WIKI.md#training-objectives) and the [runner usage examples](runner/README.md#usage).
 - Mini exercise: write a checklist of required files for running inference on another machine.
 - Done when: person can list minimum required artifacts for inference and resume training.
 
@@ -311,15 +302,20 @@ Use this order when onboarding a new developer.
 
 ## 5. Minimal Command View (Optional)
 
-Concept-first remains the priority.  
-If you want the smallest practical loop:
+Build the trainer and the runner (via the Delphi IDE or CLI; [build_trainer.bat](trainer/build_trainer.bat) and [build_runner.bat](runner/build_runner.bat) are included as example build scripts). From your chosen working directory — with the compiled executables, `PascalGPT_Inference.ptx` beside the runner (and `PascalGPT_MathKernels.ptx` available to the trainer when training on GPU), and a plain-text corpus containing more than 1,000 words (for example `dataset.txt`) — run:
 
-```bash
-demos\trainer\pascalgpt.trainer.exe -c config.json -train config.train.json dataset.txt
-demos\finetuner\pascalgpt.finetuner.exe
-output\runner.exe --model output\model\<dataset>
+```powershell
+.\pascalgpt.trainer.exe -c <repo>\PresetTraining\training.debug.json dataset.txt
+.\runner.exe infer --model .\model\dataset --prompt "Object Pascal is" --greedy --max-tokens 20
 ```
-Note: finetuner demo relies on instruction.json for its configuration.
+
+The debug preset trains on CPU. The Win64 runner uses an NVIDIA GPU (compute capability 7.5 or newer with the default PTX).
+
+For interactive completions from the same export, run this from the same directory. Each prompt starts a new completion.
+
+```powershell
+.\runner.exe --model .\model\dataset
+```
 
 ## 6. Frequent Misunderstandings
 
@@ -330,17 +326,14 @@ Note: finetuner demo relies on instruction.json for its configuration.
 - "Tokenizer is just preprocessing":
   - Tokenizer choices can change sequence length, memory, and quality a lot.
 - "Artifacts are optional":
-  - Missing vocab/merges/config can make checkpoints hard to reuse correctly.
+  - A Dolphin export needs its matching tokenizer and architecture configuration for the runner to load the weights.
 
 ## 7. Where to Learn More
 
 Start with project docs:
 
-- `DOCS/WIKI.md` (full technical reference)
-- `DOCS/WIKI.md` -> Architecture Overview
-- `DOCS/WIKI.md` -> Training Features
-- `DOCS/WIKI.md` -> GPU Architecture
-- `DOCS/WIKI.md` -> Troubleshooting
+- [Project wiki](../WIKI.md) for the architecture, training features, GPU implementation and troubleshooting.
+- [Runner README](runner/README.md) for building the executable, choosing a compatible model and running inference.
 
 Then use external learning in this order:
 
